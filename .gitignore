@@ -1,0 +1,19 @@
+# 依赖与构建产物
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# 本地环境变量（如 Cesium Ion Token / 天地图 tk，绝不提交！）
+.env
+.env.*
+!.env.example
+
+# IDE 与日志
+.idea/
+.vscode/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
