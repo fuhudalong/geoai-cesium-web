@@ -18,17 +18,68 @@ const DEFAULT_CHINA_VIEW = {
 }
 
 /**
+ * 根据环境构造底图图层组合（支持 3 种来源，按优先级自动降级）：
+ * 1. 若配置了 VITE_CUSTOM_TILE_URL：走本地/内网自定义 XYZ 瓦片（全离线）
+ * 2. 若配置了 VITE_TIANDITU_TK：走天地图影像 + 中文注记（标准 WGS84/CGCS2000，无坐标偏移）
+ * 3. 默认免 Key 开箱即用：走国内极速直连的高德卫星影像 + 中文路网注记叠加层
+ *    （注意：高德为 GCJ-02 火星坐标，学习调试极快；正式测绘项目建议切天地图或自建 WGS84 瓦片）
+ */
+function buildBaseProviders(): {
+  base: Cesium.ImageryProvider
+  labelOverlay?: Cesium.ImageryProvider
+  sourceName: string
+} {
+  const customUrl = import.meta.env.VITE_CUSTOM_TILE_URL?.trim()
+  if (customUrl) {
+    return {
+      base: new Cesium.UrlTemplateImageryProvider({ url: customUrl }),
+      sourceName: '自定义离线瓦片',
+    }
+  }
+
+  const tdtTk = import.meta.env.VITE_TIANDITU_TK?.trim()
+  if (tdtTk) {
+    return {
+      base: new Cesium.UrlTemplateImageryProvider({
+        url: `https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
+        subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
+        maximumLevel: 18,
+      }),
+      labelOverlay: new Cesium.UrlTemplateImageryProvider({
+        url: `https://t{s}.tianditu.gov.cn/DataServer?T=cia_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
+        subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
+        maximumLevel: 18,
+      }),
+      sourceName: '天地图影像 + 注记 (WGS84)',
+    }
+  }
+
+  // 默认：高德卫星影像 (style=6) + 透明路网中文地名注记 (style=8)
+  // subdomains 分流到 webst01~04，利用浏览器 HTTP 多域名并发加载瓦片
+  return {
+    base: new Cesium.UrlTemplateImageryProvider({
+      url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
+      subdomains: ['1', '2', '3', '4'],
+      maximumLevel: 18,
+    }),
+    labelOverlay: new Cesium.UrlTemplateImageryProvider({
+      url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}',
+      subdomains: ['1', '2', '3', '4'],
+      maximumLevel: 18,
+    }),
+    sourceName: '高德影像 + 中文注记 (免Key直连)',
+  }
+}
+
+/**
  * 1. 创建并初始化 Cesium Viewer（地球实例）
- * 这里用免费的 ArcGIS 卫星影像瓦片，不需要 Cesium Ion Token 也能直接看到地球。
- * 以后想换天地图，只需把 url 换成天地图的 WMTS/XYZ 地址并附上你的 tk。
  */
 export function createMapViewer(container: HTMLElement): Cesium.Viewer {
-  const satelliteProvider = new Cesium.UrlTemplateImageryProvider({
-    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-  })
+  const { base, labelOverlay, sourceName } = buildBaseProviders()
+  console.log(`[GeoAI] 当前底图源: ${sourceName}`)
 
   const viewer = new Cesium.Viewer(container, {
-    baseLayer: new Cesium.ImageryLayer(satelliteProvider),
+    baseLayer: new Cesium.ImageryLayer(base),
     // 关闭学习阶段用不到的默认小部件，让界面和 DOM 结构更干净
     animation: false,
     timeline: false,
@@ -41,6 +92,11 @@ export function createMapViewer(container: HTMLElement): Cesium.Viewer {
     infoBox: true,
     selectionIndicator: true,
   })
+
+  // 如果有中文注记/路网透明叠加层，叠在影像底图之上
+  if (labelOverlay) {
+    viewer.imageryLayers.addImageryProvider(labelOverlay)
+  }
 
   // 隐藏底部版权信息栏（正式上线请按数据源要求保留合规署名）
   const creditContainer = viewer.cesiumWidget.creditContainer as HTMLElement
