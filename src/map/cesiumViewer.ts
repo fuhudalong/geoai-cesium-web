@@ -267,9 +267,7 @@ export function executeMapAction(viewer: Cesium.Viewer, action: MapAction) {
       resetView(viewer)
       break
 
-    case 'CHAT':
     default:
-      // 普通对话，不动地图
       break
   }
 }

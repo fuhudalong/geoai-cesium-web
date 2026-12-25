@@ -1,11 +1,8 @@
-import type { AgentEvent, AiHealthInfo, GeoAgentResponse, MapAction } from '../types/geo'
+import type { AgentEvent, AiHealthInfo } from '../types/geo'
 
 /**
- * 专门负责发 HTTP 请求的文件。
- * 学习期刻意不用 axios，用浏览器原生 fetch，让你看清请求的每一个细节：
- * - 请求地址 /api/... 会被 vite.config.ts 代理到 http://localhost:8080/api/...
- * - 响应状态码 response.ok
- * - 流式接口用 response.body.getReader() 逐块读取 SSE (Server-Sent Events)
+ * 统一 HTTP / SSE 请求层。
+ * /api/... 会被 vite.config.ts 代理到 http://localhost:8080/api/...
  */
 
 /**
@@ -20,54 +17,7 @@ export async function fetchAiHealth(): Promise<AiHealthInfo> {
 }
 
 /**
- * 2. GeoAI 地图指令接口（一次性返回结构化 MapAction JSON）
- */
-export async function sendGeoCommand(message: string): Promise<MapAction> {
-  const response = await fetch('/api/geo/command', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      sessionId: 'geo-learning-session',
-      message,
-    }),
-  })
-
-  if (!response.ok) {
-    const errorText = await response.text()
-    throw new Error(`后端接口报错 (${response.status}): ${errorText}`)
-  }
-
-  return (await response.json()) as MapAction
-}
-
-/**
- * 2b. W2 GeoAI 多工具 Agent 接口（/api/geo/agent）
- * 一句话触发大模型自主调用 0~N 个后端 @Tool，返回自然语言总结 + MapAction 动作队列。
- */
-export async function sendGeoAgent(message: string): Promise<GeoAgentResponse> {
-  const response = await fetch('/api/geo/agent', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      sessionId: 'geo-agent-session',
-      message,
-    }),
-  })
-
-  if (!response.ok) {
-    const errorText = await response.text()
-    throw new Error(`Agent 接口报错 (${response.status}): ${errorText}`)
-  }
-
-  return (await response.json()) as GeoAgentResponse
-}
-
-/**
- * 2c. W2 显式 Agent 循环流式接口（/api/geo/agent/stream）
+ * 2. 显式 Agent 循环流式接口（/api/geo/agent/stream）
  * 后端按 SSE 实时推送每一步 step_start / tool_call / tool_result / final / error JSON。
  */
 export async function streamGeoAgent(
@@ -116,10 +66,7 @@ export async function streamGeoAgent(
 }
 
 /**
- * 3. SSE 流式对话接口（/api/ai/chat/stream）
- * 底层数据交互原理：
- * 后端返回 Content-Type: text/event-stream，格式是一行行 "data:某段文字\n\n"
- * 浏览器用 ReadableStream 边收边解码，每收到一小段就回调 onChunk(text)，实现打字机效果。
+ * 3. 通用 SSE 流式对话接口（/api/ai/chat/stream）
  */
 export async function streamAiChat(
   sessionId: string,
@@ -148,10 +95,7 @@ export async function streamAiChat(
     const { done, value } = await reader.read()
     if (done) break
 
-    // 把二进制 Uint8Array 解码成 UTF-8 字符串，stream: true 防止多字节中文被截断乱码
     buffer += decoder.decode(value, { stream: true })
-
-    // SSE 协议按换行切分，处理所有以 "data:" 开头的有效行
     const lines = buffer.split('\n')
     buffer = lines.pop() ?? ''
 

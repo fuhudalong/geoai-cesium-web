@@ -180,9 +180,6 @@ function handleReset() {
           <pre v-if="item.rawActions && item.rawActions.length > 0" class="msg-json">{{
             JSON.stringify(item.rawActions, null, 2)
           }}</pre>
-          <pre v-else-if="item.rawAction" class="msg-json">{{
-            JSON.stringify(item.rawAction, null, 2)
-          }}</pre>
         </div>
       </div>
 
