@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import type * as Cesium from 'cesium'
-import { fetchAiHealth, sendGeoCommand, streamAiChat } from './api/geoApi'
+import { fetchAiHealth, streamAiChat, streamGeoAgent } from './api/geoApi'
 import {
   clearMarkers,
   createMapViewer,
-  executeMapAction,
+  executeMapActions,
   resetView,
 } from './map/cesiumViewer'
 import type { AiHealthInfo, ChatItem } from './types/geo'
@@ -24,12 +24,12 @@ const mode = ref<'geo' | 'chat'>('geo')
 const health = ref<AiHealthInfo | null>(null)
 const healthError = ref<string | null>(null)
 
-const inputText = ref('飞到北京故宫，标一个红色点，拉近到3000米')
+const inputText = ref('标出北京故宫和上海东方明珠，连一条青色线，算一下直线距离，把视角拉到能看清整条线')
 const isLoading = ref(false)
 const messages = ref<ChatItem[]>([
   {
     role: 'ai',
-    text: '你好！上方可切换【地图指挥】或【SSE 流式问答】。试试输入：“飞到杭州西湖并标青色点”。',
+    text: '你好！现在【地图指挥】已升级为 W2 多工具 Agent：一句话可自主连续调用标点、画线、测距、飞行等多个工具。',
   },
 ])
 
@@ -59,7 +59,7 @@ function switchMode(nextMode: 'geo' | 'chat') {
   mode.value = nextMode
   inputText.value =
     nextMode === 'geo'
-      ? '飞到北京故宫，标一个红色点，拉近到3000米'
+      ? '标出北京故宫和上海东方明珠，连一条青色线，算一下直线距离，把视角拉到能看清整条线'
       : '用 3 句话解释 Spring AI 的 ChatClient 和 Advisor 是怎么配合的'
 }
 
@@ -73,15 +73,24 @@ async function handleSend() {
 
   try {
     if (mode.value === 'geo') {
-      const action = await sendGeoCommand(text)
-      messages.value.push({
-        role: 'ai',
-        text: action.reply,
-        rawAction: action,
+      // 显式 Agent 循环：先插入空气泡，边收 SSE 步骤事件边实时在地球上执行动作
+      const aiMsg: ChatItem = { role: 'ai', text: '', agentSteps: [], rawActions: [] }
+      messages.value.push(aiMsg)
+      const reactiveMsg = messages.value[messages.value.length - 1]
+
+      await streamGeoAgent('geo-agent-session', text, (ev) => {
+        reactiveMsg.agentSteps!.push(ev)
+        if (ev.type === 'tool_result' && ev.actions && ev.actions.length > 0) {
+          reactiveMsg.rawActions!.push(...ev.actions)
+          if (viewer) {
+            executeMapActions(viewer, ev.actions)
+          }
+        } else if (ev.type === 'final') {
+          reactiveMsg.text = ev.reply ?? ''
+        } else if (ev.type === 'error') {
+          reactiveMsg.text = `Agent 执行异常：${ev.result ?? '未知错误'}`
+        }
       })
-      if (viewer) {
-        executeMapAction(viewer, action)
-      }
     } else {
       // 流式问答：先插入一条空消息，再在 onChunk 回调里不断往 .text 上追加字符
       const aiMsg: ChatItem = { role: 'ai', text: '' }
@@ -156,8 +165,22 @@ function handleReset() {
           class="msg"
           :class="item.role"
         >
+          <div v-if="item.agentSteps && item.agentSteps.length > 0" class="agent-steps">
+            <div v-for="(ev, sIdx) in item.agentSteps" :key="sIdx" class="step-item" :class="ev.type">
+              <span v-if="ev.type === 'step_start'">⏳ 第 {{ ev.step }}/{{ ev.maxSteps }} 步思考中…</span>
+              <span v-else-if="ev.type === 'tool_call'">🔧 调用 <b>{{ ev.tool }}</b> {{ ev.args }}</span>
+              <span v-else-if="ev.type === 'tool_result'">
+                ✅ {{ ev.tool }}（{{ ev.durationMs }}ms）{{ ev.result }}
+              </span>
+              <span v-else-if="ev.type === 'final'">🏁 完成（共 {{ ev.step }} 步）</span>
+              <span v-else-if="ev.type === 'error'">❌ {{ ev.result }}</span>
+            </div>
+          </div>
           <div class="msg-text">{{ item.text }}</div>
-          <pre v-if="item.rawAction" class="msg-json">{{
+          <pre v-if="item.rawActions && item.rawActions.length > 0" class="msg-json">{{
+            JSON.stringify(item.rawActions, null, 2)
+          }}</pre>
+          <pre v-else-if="item.rawAction" class="msg-json">{{
             JSON.stringify(item.rawAction, null, 2)
           }}</pre>
         </div>
@@ -320,6 +343,40 @@ function handleReset() {
   color: #38bdf8;
   overflow-x: auto;
   white-space: pre;
+}
+
+.agent-steps {
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  background: #0b1220;
+  border: 1px solid #334155;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.step-item {
+  color: #94a3b8;
+  word-break: break-word;
+}
+
+.step-item.tool_call {
+  color: #facc15;
+}
+
+.step-item.tool_result {
+  color: #4ade80;
+}
+
+.step-item.final {
+  color: #38bdf8;
+}
+
+.step-item.error {
+  color: #f87171;
 }
 
 .input-bar {

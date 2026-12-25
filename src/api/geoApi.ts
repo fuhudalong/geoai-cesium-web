@@ -1,4 +1,4 @@
-import type { AiHealthInfo, MapAction } from '../types/geo'
+import type { AgentEvent, AiHealthInfo, GeoAgentResponse, MapAction } from '../types/geo'
 
 /**
  * 专门负责发 HTTP 请求的文件。
@@ -40,6 +40,79 @@ export async function sendGeoCommand(message: string): Promise<MapAction> {
   }
 
   return (await response.json()) as MapAction
+}
+
+/**
+ * 2b. W2 GeoAI 多工具 Agent 接口（/api/geo/agent）
+ * 一句话触发大模型自主调用 0~N 个后端 @Tool，返回自然语言总结 + MapAction 动作队列。
+ */
+export async function sendGeoAgent(message: string): Promise<GeoAgentResponse> {
+  const response = await fetch('/api/geo/agent', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      sessionId: 'geo-agent-session',
+      message,
+    }),
+  })
+
+  if (!response.ok) {
+    const errorText = await response.text()
+    throw new Error(`Agent 接口报错 (${response.status}): ${errorText}`)
+  }
+
+  return (await response.json()) as GeoAgentResponse
+}
+
+/**
+ * 2c. W2 显式 Agent 循环流式接口（/api/geo/agent/stream）
+ * 后端按 SSE 实时推送每一步 step_start / tool_call / tool_result / final / error JSON。
+ */
+export async function streamGeoAgent(
+  sessionId: string,
+  message: string,
+  onEvent: (event: AgentEvent) => void,
+): Promise<void> {
+  const response = await fetch('/api/geo/agent/stream', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    },
+    body: JSON.stringify({ sessionId, message }),
+  })
+
+  if (!response.ok || !response.body) {
+    const errorText = await response.text()
+    throw new Error(`Agent 流式接口报错 (${response.status}): ${errorText}`)
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  let buffer = ''
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+
+    for (const line of lines) {
+      if (line.startsWith('data:')) {
+        const raw = line.slice(5).trim()
+        if (!raw) continue
+        try {
+          onEvent(JSON.parse(raw) as AgentEvent)
+        } catch (err) {
+          console.warn('[GeoAI] 跳过无法解析的 SSE 行:', raw, err)
+        }
+      }
+    }
+  }
 }
 
 /**

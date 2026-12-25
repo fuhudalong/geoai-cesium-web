@@ -54,6 +54,16 @@ function buildBaseProviders(): {
     }
   }
 
+  // 可选：在 .env.local 配置 VITE_MAP_PROVIDER=osm 可切换为无火星偏移的 OpenStreetMap (WGS84/EPSG:3857)
+  if (import.meta.env.VITE_MAP_PROVIDER?.trim().toLowerCase() === 'osm') {
+    return {
+      base: new Cesium.OpenStreetMapImageryProvider({
+        url: 'https://tile.openstreetmap.org/',
+      }),
+      sourceName: 'OpenStreetMap (WGS84 无偏移)',
+    }
+  }
+
   // 默认：高德卫星影像 (style=6) + 透明路网中文地名注记 (style=8)
   // subdomains 分流到 webst01~04，利用浏览器 HTTP 多域名并发加载瓦片
   return {
@@ -161,10 +171,45 @@ export function addMarker(
 }
 
 /**
- * 4. 清空所有标注
+ * 3b. 渲染标准 RFC 7946 GeoJSON 矢量图形（点 / 线 / 面）
+ */
+export function addGeoJson(
+  viewer: Cesium.Viewer,
+  geojson: Record<string, unknown>,
+  label?: string | null,
+  colorName = 'cyan',
+) {
+  const safeColor = Cesium.Color.fromCssColorString(colorName) ?? Cesium.Color.CYAN
+
+  void Cesium.GeoJsonDataSource.load(geojson, {
+    stroke: safeColor,
+    fill: safeColor.withAlpha(0.35),
+    strokeWidth: 4,
+    markerColor: safeColor,
+    clampToGround: false,
+  })
+    .then((dataSource) => {
+      dataSource.name = label ?? 'GeoJSON 图层'
+      // 线宽在 WebGL 下使用统一高亮材质，避免细线不易察觉
+      for (const entity of dataSource.entities.values) {
+        if (entity.polyline) {
+          entity.polyline.width = new Cesium.ConstantProperty(4)
+          entity.polyline.material = new Cesium.ColorMaterialProperty(safeColor)
+        }
+      }
+      return viewer.dataSources.add(dataSource)
+    })
+    .catch((err) => {
+      console.error('[GeoAI] GeoJSON 加载失败:', err)
+    })
+}
+
+/**
+ * 4. 清空所有标注与 GeoJSON 图层
  */
 export function clearMarkers(viewer: Cesium.Viewer) {
   viewer.entities.removeAll()
+  viewer.dataSources.removeAll(true)
 }
 
 /**
@@ -208,6 +253,12 @@ export function executeMapAction(viewer: Cesium.Viewer, action: MapAction) {
       }
       break
 
+    case 'ADD_GEOJSON':
+      if (action.geojson) {
+        addGeoJson(viewer, action.geojson, action.label, action.color ?? 'cyan')
+      }
+      break
+
     case 'CLEAR_MARKERS':
       clearMarkers(viewer)
       break
@@ -220,5 +271,14 @@ export function executeMapAction(viewer: Cesium.Viewer, action: MapAction) {
     default:
       // 普通对话，不动地图
       break
+  }
+}
+
+/**
+ * 7. 按顺序执行多工具 Agent 返回的动作指令队列
+ */
+export function executeMapActions(viewer: Cesium.Viewer, actions: MapAction[]) {
+  for (const action of actions) {
+    executeMapAction(viewer, action)
   }
 }
