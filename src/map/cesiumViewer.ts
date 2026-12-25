@@ -225,6 +225,69 @@ export function resetView(viewer: Cesium.Viewer, animate = true) {
   )
 }
 
+const BASEMAP_PRESETS: Record<
+  string,
+  { brightness: number; contrast: number; saturation: number; hue: number; gamma: number }
+> = {
+  default: { brightness: 1.0, contrast: 1.0, saturation: 1.0, hue: 0.0, gamma: 1.0 },
+  dark: { brightness: 0.45, contrast: 1.35, saturation: 0.35, hue: 0.0, gamma: 0.8 },
+  night: { brightness: 0.32, contrast: 1.45, saturation: 0.65, hue: 0.6, gamma: 0.75 },
+  blueprint: { brightness: 0.55, contrast: 1.4, saturation: 1.25, hue: 1.4, gamma: 0.85 },
+  vintage: { brightness: 0.9, contrast: 1.1, saturation: 0.45, hue: -0.2, gamma: 1.15 },
+}
+
+/**
+ * 5b. 动态调整底图配色与滤镜（无需重启或重新拉瓦片，毫秒级生效）
+ */
+export function updateBasemapStyle(viewer: Cesium.Viewer, style: Record<string, unknown>) {
+  const theme = typeof style.theme === 'string' ? style.theme.toLowerCase() : 'default'
+  const preset = BASEMAP_PRESETS[theme] ?? BASEMAP_PRESETS.default
+
+  const brightness = typeof style.brightness === 'number' ? style.brightness : preset.brightness
+  const contrast = typeof style.contrast === 'number' ? style.contrast : preset.contrast
+  const saturation = typeof style.saturation === 'number' ? style.saturation : preset.saturation
+  const hue = typeof style.hue === 'number' ? style.hue : preset.hue
+  const gamma = typeof style.gamma === 'number' ? style.gamma : preset.gamma
+
+  for (let i = 0; i < viewer.imageryLayers.length; i++) {
+    const layer = viewer.imageryLayers.get(i)
+    layer.brightness = brightness
+    layer.contrast = contrast
+    layer.saturation = saturation
+    layer.hue = hue
+    layer.gamma = gamma
+  }
+}
+
+/**
+ * 5c. 动态切换地球环境光照、雾效与大气层（模拟黎明/正午/黄昏/午夜太阳角）
+ */
+export function setEnvironment(viewer: Cesium.Viewer, env: Record<string, unknown>) {
+  const timeOfDay = typeof env.timeOfDay === 'string' ? env.timeOfDay.toLowerCase() : 'noon'
+  const enableLighting = typeof env.enableLighting === 'boolean' ? env.enableLighting : false
+  const enableFog = typeof env.enableFog === 'boolean' ? env.enableFog : true
+  const skyAtmosphere = typeof env.skyAtmosphere === 'boolean' ? env.skyAtmosphere : true
+
+  viewer.scene.globe.enableLighting = enableLighting
+  viewer.scene.fog.enabled = enableFog
+  if (viewer.scene.skyAtmosphere) {
+    viewer.scene.skyAtmosphere.show = skyAtmosphere
+  }
+
+  // 以中国东八区（UTC+8）为例设置太阳时刻，对应 UTC 小时
+  const utcIsoByTime: Record<string, string> = {
+    dawn: '2026-06-21T22:00:00Z', // 北京时间 06:00
+    noon: '2026-06-21T04:00:00Z', // 北京时间 12:00
+    dusk: '2026-06-21T10:30:00Z', // 北京时间 18:30
+    midnight: '2026-06-21T16:00:00Z', // 北京时间 00:00
+  }
+  const iso = utcIsoByTime[timeOfDay]
+  if (iso) {
+    viewer.clock.currentTime = Cesium.JulianDate.fromIso8601(iso)
+    viewer.clock.shouldAnimate = false
+  }
+}
+
 /**
  * 6. 统一调度器：把后端 Spring AI 返回的 MapAction JSON 执行成真实地图动作
  */
@@ -256,6 +319,18 @@ export function executeMapAction(viewer: Cesium.Viewer, action: MapAction) {
     case 'ADD_GEOJSON':
       if (action.geojson) {
         addGeoJson(viewer, action.geojson, action.label, action.color ?? 'cyan')
+      }
+      break
+
+    case 'UPDATE_STYLE':
+      if (action.style) {
+        updateBasemapStyle(viewer, action.style)
+      }
+      break
+
+    case 'SET_ENVIRONMENT':
+      if (action.style) {
+        setEnvironment(viewer, action.style)
       }
       break
 

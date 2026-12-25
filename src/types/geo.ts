@@ -5,6 +5,8 @@ export type MapActionType =
   | 'FLY_TO'
   | 'ADD_MARKER'
   | 'ADD_GEOJSON'
+  | 'UPDATE_STYLE'
+  | 'SET_ENVIRONMENT'
   | 'CLEAR_MARKERS'
   | 'RESET_VIEW'
 
@@ -16,6 +18,7 @@ export interface MapAction {
   label: string | null
   color: string | null
   geojson?: Record<string, unknown> | null
+  style?: Record<string, unknown> | null
 }
 
 /**
