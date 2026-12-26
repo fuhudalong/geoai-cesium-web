@@ -63,12 +63,30 @@ export interface ModelEndpointView {
   modelName: string
   apiKeyEnv: string | null
   apiKeyConfigured: boolean
+  apiKeyMasked: string | null
   supportsThinking: boolean
   supportsVision: boolean
   enabled: boolean
   isDefault: boolean
   priority: number
   updatedAt: string | null
+}
+
+export interface ModelEndpointUpsertRequest {
+  id: string
+  role: ModelRole
+  provider: string
+  displayName: string
+  baseUrl: string
+  completionsPath?: string
+  modelName: string
+  apiKeyEnv?: string | null
+  apiKey?: string | null
+  supportsThinking?: boolean
+  supportsVision?: boolean
+  enabled?: boolean
+  isDefault?: boolean
+  priority?: number
 }
 
 export interface ModelProbeResult {

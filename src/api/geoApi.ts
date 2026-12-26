@@ -1,6 +1,7 @@
 import type {
   AgentEvent,
   AiHealthInfo,
+  ModelEndpointUpsertRequest,
   ModelEndpointView,
   ModelProbeResult,
 } from '../types/geo'
@@ -108,4 +109,36 @@ export async function testModel(id: string): Promise<ModelProbeResult> {
     throw new Error(`测速请求失败 (${response.status})`)
   }
   return (await response.json()) as ModelProbeResult
+}
+
+export async function upsertModel(
+  payload: ModelEndpointUpsertRequest,
+): Promise<ModelEndpointView[]> {
+  const response = await fetch('/api/llm/models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!response.ok) {
+    const errText = await response.text()
+    throw new Error(`保存模型失败 (${response.status}): ${errText}`)
+  }
+  return (await response.json()) as ModelEndpointView[]
+}
+
+export async function deleteModel(id: string): Promise<ModelEndpointView[]> {
+  const response = await fetch(`/api/llm/models/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  })
+  if (!response.ok) {
+    let msg = `删除模型失败 (${response.status})`
+    try {
+      const data = (await response.json()) as { message?: string }
+      if (data.message) msg = data.message
+    } catch {
+      // ignore non-json error body
+    }
+    throw new Error(msg)
+  }
+  return (await response.json()) as ModelEndpointView[]
 }

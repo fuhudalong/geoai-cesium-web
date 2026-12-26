@@ -2,11 +2,13 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type * as Cesium from 'cesium'
 import {
+  deleteModel,
   fetchAiHealth,
   fetchModels,
   setDefaultModel,
   streamGeoAgent,
   testModel,
+  upsertModel,
 } from './api/geoApi'
 import {
   clearMarkers,
@@ -17,6 +19,7 @@ import {
 import type {
   AiHealthInfo,
   ChatItem,
+  ModelEndpointUpsertRequest,
   ModelEndpointView,
   ModelProbeResult,
   ModelRole,
@@ -68,6 +71,10 @@ const models = ref<ModelEndpointView[]>([])
 const modelsError = ref<string | null>(null)
 const probeResults = ref<Record<string, ModelProbeResult>>({})
 const probingId = ref<string | null>(null)
+
+const editingModel = ref<ModelEndpointUpsertRequest | null>(null)
+const isNewModel = ref(false)
+const savingModel = ref(false)
 
 const activeSmartModel = computed(() => {
   const smart = models.value.find((m) => m.role === 'SMART' && m.isDefault && m.enabled)
@@ -142,6 +149,71 @@ async function handleProbe(id: string) {
     }
   } finally {
     probingId.value = null
+  }
+}
+
+function openCreateModel() {
+  isNewModel.value = true
+  editingModel.value = {
+    id: '',
+    role: 'SMART',
+    provider: 'openai-compatible',
+    displayName: '',
+    baseUrl: 'https://api.siliconflow.cn',
+    completionsPath: '/v1/chat/completions',
+    modelName: '',
+    apiKeyEnv: '',
+    apiKey: '',
+    supportsThinking: false,
+    supportsVision: false,
+    enabled: true,
+    isDefault: false,
+    priority: 50,
+  }
+  modelsError.value = null
+}
+
+function openEditModel(m: ModelEndpointView) {
+  isNewModel.value = false
+  editingModel.value = {
+    id: m.id,
+    role: m.role,
+    provider: m.provider,
+    displayName: m.displayName,
+    baseUrl: m.baseUrl,
+    completionsPath: m.completionsPath,
+    modelName: m.modelName,
+    apiKeyEnv: m.apiKeyEnv ?? '',
+    apiKey: '', // 只写不读：编辑时留空保留库内原密文
+    supportsThinking: m.supportsThinking,
+    supportsVision: m.supportsVision,
+    enabled: m.enabled,
+    isDefault: m.isDefault,
+    priority: m.priority,
+  }
+  modelsError.value = null
+}
+
+async function handleSaveModel() {
+  if (!editingModel.value) return
+  savingModel.value = true
+  try {
+    models.value = await upsertModel(editingModel.value)
+    editingModel.value = null
+    modelsError.value = null
+  } catch (err) {
+    modelsError.value = err instanceof Error ? err.message : '保存失败'
+  } finally {
+    savingModel.value = false
+  }
+}
+
+async function handleDeleteModel(m: ModelEndpointView) {
+  try {
+    models.value = await deleteModel(m.id)
+    modelsError.value = null
+  } catch (err) {
+    modelsError.value = err instanceof Error ? err.message : '删除失败'
   }
 }
 
@@ -300,7 +372,47 @@ function handleReset() {
 
       <!-- Tab 2：模型路由与连通性测速 -->
       <section v-else class="tab-body models-body">
+        <div class="models-toolbar">
+          <button class="mini-btn accent" @click="openCreateModel">+ 新增模型</button>
+          <button class="mini-btn" @click="refreshModels">刷新</button>
+        </div>
+
         <div v-if="modelsError" class="error-banner">{{ modelsError }}</div>
+
+        <form v-if="editingModel" class="model-form" @submit.prevent="handleSaveModel">
+          <div class="form-title">{{ isNewModel ? '新增模型端点' : `编辑：${editingModel.id}` }}</div>
+          <input v-model="editingModel.id" :disabled="!isNewModel" placeholder="唯一 ID（如 my-ds-r1）" required />
+          <div class="form-row">
+            <select v-model="editingModel.role">
+              <option value="SMART">SMART</option>
+              <option value="FAST">FAST</option>
+              <option value="VISION">VISION</option>
+              <option value="LOCAL">LOCAL</option>
+            </select>
+            <input v-model="editingModel.provider" placeholder="供应商（如 siliconflow）" required />
+          </div>
+          <input v-model="editingModel.displayName" placeholder="显示名称" required />
+          <input v-model="editingModel.baseUrl" placeholder="Base URL（如 https://api.siliconflow.cn）" required />
+          <input v-model="editingModel.completionsPath" placeholder="路径（默认 /v1/chat/completions）" />
+          <input v-model="editingModel.modelName" placeholder="模型名（如 deepseek-ai/DeepSeek-V3）" required />
+          <input
+            v-model="editingModel.apiKey"
+            type="password"
+            autocomplete="off"
+            :placeholder="isNewModel ? 'API Key（AES-256-GCM 加密入库）' : '新 API Key（留空保持现有密钥）'"
+          />
+          <div class="form-checks">
+            <label><input type="checkbox" v-model="editingModel.supportsVision" /> 视觉</label>
+            <label><input type="checkbox" v-model="editingModel.supportsThinking" /> 思考</label>
+            <label><input type="checkbox" v-model="editingModel.isDefault" /> 设为默认</label>
+          </div>
+          <div class="model-actions">
+            <button type="submit" class="mini-btn accent" :disabled="savingModel">
+              {{ savingModel ? '保存中…' : '保存' }}
+            </button>
+            <button type="button" class="mini-btn" @click="editingModel = null">取消</button>
+          </div>
+        </form>
 
         <div v-for="group in groupedModels" :key="group.role" class="role-group">
           <div class="role-title">{{ group.label }}</div>
@@ -320,7 +432,7 @@ function handleReset() {
             </div>
             <div class="model-tags">
               <span class="badge" :class="m.apiKeyConfigured ? 'ok' : 'warn'">
-                {{ m.apiKeyConfigured ? '就绪' : `缺 ${m.apiKeyEnv}` }}
+                {{ m.apiKeyConfigured ? (m.apiKeyMasked ? `就绪 ${m.apiKeyMasked}` : '就绪') : '未配 Key' }}
               </span>
               <span v-if="m.supportsVision" class="badge">视觉</span>
               <span v-if="m.supportsThinking" class="badge">思考</span>
@@ -339,6 +451,14 @@ function handleReset() {
                 @click="handleProbe(m.id)"
               >
                 {{ probingId === m.id ? '测速中…' : '测速' }}
+              </button>
+              <button class="mini-btn" @click="openEditModel(m)">编辑</button>
+              <button
+                v-if="!m.isDefault"
+                class="mini-btn danger"
+                @click="handleDeleteModel(m)"
+              >
+                删除
               </button>
             </div>
             <div
@@ -675,6 +795,68 @@ function handleReset() {
   overflow-y: auto;
   padding: 12px 14px 16px;
   gap: 12px;
+}
+
+.models-toolbar {
+  display: flex;
+  gap: 6px;
+}
+
+.mini-btn.danger {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fecaca;
+}
+
+.model-form {
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(2, 6, 23, 0.72);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.form-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #bae6fd;
+}
+
+.model-form input,
+.model-form select {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(15, 23, 42, 0.9);
+  color: #f8fafc;
+  font-size: 12px;
+  outline: none;
+}
+
+.model-form input:disabled {
+  opacity: 0.6;
+}
+
+.form-row {
+  display: grid;
+  grid-template-columns: 92px 1fr;
+  gap: 6px;
+}
+
+.form-checks {
+  display: flex;
+  gap: 12px;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.form-checks label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
 }
 
 .error-banner {
