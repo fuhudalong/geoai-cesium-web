@@ -34,11 +34,10 @@ import type {
 } from './types/geo'
 
 /**
- * 一体化 GeoAI 指挥台：
- * - 右侧：100% 全屏 Cesium 地球（Viewer 保持在普通变量中，绝不放进 Vue ref()）
- * - 左侧：悬浮毛玻璃面板，精简为 2 个 Tab：
- *   1. 「对话」：问答与地图指挥合一，同一会话、同一记忆，步骤时间线可折叠
- *   2. 「模型」：按 SMART / FAST / VISION / LOCAL 管理端点、切换默认模型与一键测速
+ * 主流 AI 工作台三栏布局：
+ * - 最左栏（220px 可收起）：会话列表 + 新建对话 + 底部模型管理入口（像 ChatGPT / DeepSeek）
+ * - 中间栏（420px）：清爽对话流（或点击底部「模型配置」切换为模型管理视图）
+ * - 最右栏（flex: 1）：无遮挡 Cesium 三维地球（Viewer 绝不放进 Vue ref()）
  */
 
 const ROLE_ORDER: ModelRole[] = ['SMART', 'FAST', 'VISION', 'LOCAL']
@@ -50,21 +49,30 @@ const ROLE_LABELS: Record<ModelRole, string> = {
 }
 
 const QUICK_PROMPTS = [
-  '切成 blueprint 蓝图风，调成黄昏并开启光照阴影，在北京城区圈一个青色多边形',
-  '标出北京故宫和上海东方明珠，连一条青色线，算一下直线距离，拉远看清全貌',
-  '切成 dark 暗黑指挥风，环境调成午夜',
+  {
+    label: '蓝图黄昏 + 北京圈区',
+    text: '切成 blueprint 蓝图风，调成黄昏并开启光照阴影，在北京城区圈一个青色多边形',
+  },
+  {
+    label: '京沪连线测距',
+    text: '标出北京故宫和上海东方明珠，连一条青色线，算一下直线距离，拉远看清全貌',
+  },
+  {
+    label: '把刚才的线改红',
+    text: '把刚才那条线改成红色',
+  },
 ]
 
 const WELCOME_MSG: ChatItem = {
   role: 'ai',
-  text: '你好！这里已接通多会话与后端场景重放：刷新不丢对话和地球，点任意回复下方的「撤回到此步」即可让对话和地球一起时间倒流。',
+  text: '你好！直接提问或下达三维地图指令，我会自主调用工具并在右侧地球实时呈现。',
 }
 
 const mapContainerRef = ref<HTMLDivElement | null>(null)
 let viewer: Cesium.Viewer | null = null
 
-const activeTab = ref<'chat' | 'models'>('chat')
-const panelCollapsed = ref(false)
+const sidebarCollapsed = ref(false)
+const centerView = ref<'chat' | 'models'>('chat')
 
 const health = ref<AiHealthInfo | null>(null)
 const healthError = ref<string | null>(null)
@@ -85,6 +93,11 @@ const editingModel = ref<ModelEndpointUpsertRequest | null>(null)
 const isNewModel = ref(false)
 const savingModel = ref(false)
 
+const currentSessionTitle = computed(() => {
+  const found = sessions.value.find((s) => s.sessionId === currentSessionId.value)
+  return found ? found.title : '新对话'
+})
+
 const activeSmartModel = computed(() => {
   const smart = models.value.find((m) => m.role === 'SMART' && m.isDefault && m.enabled)
   return smart ? smart.modelName : health.value?.model ?? '未连接'
@@ -103,6 +116,11 @@ onMounted(async () => {
     viewer = createMapViewer(mapContainerRef.value)
   }
   await Promise.all([refreshHealth(), refreshModels(), initSessions()])
+})
+
+onBeforeUnmount(() => {
+  viewer?.destroy()
+  viewer = null
 })
 
 function buildMessagesFromHistory(events: HistoryEventView[]): ChatItem[] {
@@ -180,6 +198,7 @@ async function initSessions() {
 
 async function handleSelectSession(sessionId: string) {
   if (!sessionId || isLoading.value) return
+  centerView.value = 'chat'
   try {
     const detail = await fetchSessionDetail(sessionId)
     applySessionDetail(detail)
@@ -190,6 +209,7 @@ async function handleSelectSession(sessionId: string) {
 
 async function handleCreateSession() {
   if (isLoading.value) return
+  centerView.value = 'chat'
   try {
     const created = await createSession()
     sessions.value = [created, ...sessions.value]
@@ -204,11 +224,15 @@ async function handleCreateSession() {
   }
 }
 
-async function handleDeleteCurrentSession() {
-  if (!currentSessionId.value || isLoading.value) return
+async function handleDeleteSession(sessionId: string) {
+  if (isLoading.value) return
   try {
-    await deleteSessionApi(currentSessionId.value)
-    await initSessions()
+    await deleteSessionApi(sessionId)
+    if (sessionId === currentSessionId.value) {
+      await initSessions()
+    } else {
+      sessions.value = sessions.value.filter((s) => s.sessionId !== sessionId)
+    }
   } catch (err) {
     console.error('[GeoAI] 删除会话失败:', err)
   }
@@ -223,11 +247,6 @@ async function handleRollback(seq: number) {
     console.error('[GeoAI] 撤回失败:', err)
   }
 }
-
-onBeforeUnmount(() => {
-  viewer?.destroy()
-  viewer = null
-})
 
 async function refreshHealth() {
   try {
@@ -248,9 +267,11 @@ async function refreshModels() {
   }
 }
 
-async function openModelsTab() {
-  activeTab.value = 'models'
-  await refreshModels()
+async function openModelsView() {
+  centerView.value = centerView.value === 'models' ? 'chat' : 'models'
+  if (centerView.value === 'models') {
+    await refreshModels()
+  }
 }
 
 async function handleSetDefault(id: string) {
@@ -265,8 +286,7 @@ async function handleSetDefault(id: string) {
 async function handleProbe(id: string) {
   probingId.value = id
   try {
-    const res = await testModel(id)
-    probeResults.value[id] = res
+    probeResults.value[id] = await testModel(id)
   } catch (err) {
     probeResults.value[id] = {
       id,
@@ -312,7 +332,7 @@ function openEditModel(m: ModelEndpointView) {
     completionsPath: m.completionsPath,
     modelName: m.modelName,
     apiKeyEnv: m.apiKeyEnv ?? '',
-    apiKey: '', // 只写不读：编辑时留空保留库内原密文
+    apiKey: '',
     supportsThinking: m.supportsThinking,
     supportsVision: m.supportsVision,
     enabled: m.enabled,
@@ -354,6 +374,10 @@ async function handleSend() {
   const text = inputText.value.trim()
   if (!text || isLoading.value) return
 
+  if (messages.value.length === 1 && messages.value[0] === WELCOME_MSG) {
+    messages.value = []
+  }
+
   messages.value.push({ role: 'user', text })
   inputText.value = ''
   isLoading.value = true
@@ -385,7 +409,7 @@ async function handleSend() {
     sessions.value = await fetchSessions()
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err)
-    reactiveMsg.text = `请求失败：${errMsg}（请按 F12 检查 Network 并确认后端 8080 已启动）`
+    reactiveMsg.text = `请求失败：${errMsg}`
   } finally {
     isLoading.value = false
   }
@@ -401,548 +425,602 @@ function handleReset() {
 </script>
 
 <template>
-  <div class="stage">
-    <main ref="mapContainerRef" class="map-canvas"></main>
+  <div class="workspace">
+    <!-- 1. 最左侧：主流 AI 风格会话边栏 -->
+    <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
+      <div class="sidebar-top">
+        <span v-if="!sidebarCollapsed" class="brand">GeoAI</span>
+        <button
+          class="collapse-btn"
+          @click="sidebarCollapsed = !sidebarCollapsed"
+          :title="sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'"
+        >
+          {{ sidebarCollapsed ? '»' : '«' }}
+        </button>
+      </div>
 
-    <button
-      v-if="panelCollapsed"
-      class="fab-expand"
-      @click="panelCollapsed = false"
-      title="展开控制面板"
-    >
-      展开 GeoAI
-    </button>
+      <template v-if="!sidebarCollapsed">
+        <button class="new-chat-btn" :disabled="isLoading" @click="handleCreateSession">
+          ＋ 新建对话
+        </button>
 
-    <aside v-else class="glass-panel">
-      <header class="panel-header">
-        <div class="header-top">
-          <div>
-            <h1>GeoAI 指挥台</h1>
-            <div class="status-line" @click="refreshHealth" title="点击刷新后端状态">
-              <span class="dot" :class="health ? 'ok' : 'err'"></span>
-              <span v-if="health">{{ activeSmartModel }}</span>
-              <span v-else>{{ healthError ?? '后端未连接' }}</span>
-            </div>
+        <div class="session-list">
+          <div class="section-label">历史对话</div>
+          <div
+            v-for="s in sessions"
+            :key="s.sessionId"
+            class="session-item"
+            :class="{ active: s.sessionId === currentSessionId && centerView === 'chat' }"
+            @click="handleSelectSession(s.sessionId)"
+          >
+            <span class="session-title" :title="s.title">{{ s.title }}</span>
+            <button
+              v-if="sessions.length > 1"
+              class="session-del"
+              title="删除会话"
+              @click.stop="handleDeleteSession(s.sessionId)"
+            >
+              ×
+            </button>
           </div>
-          <button class="icon-btn" @click="panelCollapsed = true" title="收起面板">收起</button>
         </div>
 
-        <nav class="tabs">
-          <button :class="{ active: activeTab === 'chat' }" @click="activeTab = 'chat'">
-            对话
-          </button>
-          <button :class="{ active: activeTab === 'models' }" @click="openModelsTab">
-            模型
-          </button>
-        </nav>
-      </header>
-
-      <!-- Tab 1：一体化对话 + 地图指挥 -->
-      <section v-if="activeTab === 'chat'" class="tab-body">
-        <div class="session-bar">
-          <select
-            class="session-select"
-            :value="currentSessionId"
-            :disabled="isLoading"
-            @change="handleSelectSession(($event.target as HTMLSelectElement).value)"
-          >
-            <option v-for="s in sessions" :key="s.sessionId" :value="s.sessionId">
-              {{ s.title }}
-            </option>
-          </select>
-          <button class="mini-btn accent" :disabled="isLoading" @click="handleCreateSession">+ 新会话</button>
+        <div class="sidebar-footer">
           <button
-            v-if="sessions.length > 1"
-            class="mini-btn danger"
-            :disabled="isLoading"
-            @click="handleDeleteCurrentSession"
+            class="footer-btn"
+            :class="{ active: centerView === 'models' }"
+            @click="openModelsView"
           >
-            删
+            ⚙ 模型配置
           </button>
+          <div class="footer-status" @click="refreshHealth" title="点击刷新后端状态">
+            <span class="dot" :class="health ? 'ok' : 'err'"></span>
+            <span class="status-text">{{ health ? activeSmartModel : (healthError ?? '未连接') }}</span>
+          </div>
         </div>
+      </template>
+    </aside>
 
-        <div class="toolbar">
-          <button class="mini-btn" @click="handleReset">复位视角</button>
-          <button class="mini-btn" @click="handleClear">清空图层</button>
-        </div>
-
-        <div class="quick-chips">
-          <button
-            v-for="(p, idx) in QUICK_PROMPTS"
-            :key="idx"
-            class="chip"
-            :disabled="isLoading"
-            @click="sendQuickPrompt(p)"
-          >
-            {{ idx === 0 ? '蓝图黄昏' : idx === 1 ? '京沪连线测距' : '暗黑午夜' }}
-          </button>
-        </div>
+    <!-- 2. 中间栏：对话主区 / 模型配置区 -->
+    <section class="chat-pane">
+      <!-- 对话视图 -->
+      <template v-if="centerView === 'chat'">
+        <header class="pane-header">
+          <h2 class="pane-title" :title="currentSessionTitle">{{ currentSessionTitle }}</h2>
+          <div class="pane-actions">
+            <button class="ghost-btn" @click="handleReset">复位</button>
+            <button class="ghost-btn" @click="handleClear">清空</button>
+          </div>
+        </header>
 
         <div class="messages">
-          <div v-for="(item, idx) in messages" :key="idx" class="msg" :class="item.role">
-            <details
-              v-if="item.agentSteps && item.agentSteps.length > 0"
-              class="steps-box"
-              :open="isLoading && idx === messages.length - 1"
-            >
-              <summary>
-                执行轨迹（{{
-                  item.agentSteps.filter((s) => s.type === 'tool_result').length
-                }}
-                次工具调用）
-              </summary>
-              <div class="steps-list">
-                <div
-                  v-for="(ev, sIdx) in item.agentSteps"
-                  :key="sIdx"
-                  class="step-item"
-                  :class="ev.type"
-                >
-                  <span v-if="ev.type === 'step_start'">⏳ 第 {{ ev.step }}/{{ ev.maxSteps }} 步</span>
-                  <span v-else-if="ev.type === 'tool_call'">🔧 {{ ev.tool }} {{ ev.args }}</span>
-                  <span v-else-if="ev.type === 'tool_result'">
-                    ✅ {{ ev.tool }}（{{ ev.durationMs }}ms）{{ ev.result }}
-                  </span>
-                  <span v-else-if="ev.type === 'final'">🏁 完成（{{ ev.step }} 步）</span>
-                  <span v-else-if="ev.type === 'error'">❌ {{ ev.result }}</span>
-                </div>
-              </div>
-              <pre v-if="item.rawActions && item.rawActions.length > 0" class="msg-json">{{
-                JSON.stringify(item.rawActions, null, 2)
-              }}</pre>
-            </details>
-            <div class="msg-text">{{ item.text || (isLoading && idx === messages.length - 1 ? '思考中…' : '') }}</div>
-            <div v-if="item.role === 'ai' && item.seq != null" class="msg-footer">
-              <button
-                class="rollback-btn"
-                :disabled="isLoading"
-                @click="handleRollback(item.seq)"
-              >
-                ↺ 撤回到此步 (seq {{ item.seq }})
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <form class="input-bar" @submit.prevent="handleSend">
-          <input
-            v-model="inputText"
-            type="text"
-            placeholder="提问或下指令，例如：飞到杭州西湖 / 故宫哪年建的"
-          />
-          <button type="submit" :disabled="isLoading">
-            {{ isLoading ? '执行中' : '发送' }}
-          </button>
-        </form>
-      </section>
-
-      <!-- Tab 2：模型路由与连通性测速 -->
-      <section v-else class="tab-body models-body">
-        <div class="models-toolbar">
-          <button class="mini-btn accent" @click="openCreateModel">+ 新增模型</button>
-          <button class="mini-btn" @click="refreshModels">刷新</button>
-        </div>
-
-        <div v-if="modelsError" class="error-banner">{{ modelsError }}</div>
-
-        <form v-if="editingModel" class="model-form" @submit.prevent="handleSaveModel">
-          <div class="form-title">{{ isNewModel ? '新增模型端点' : `编辑：${editingModel.id}` }}</div>
-          <input v-model="editingModel.id" :disabled="!isNewModel" placeholder="唯一 ID（如 my-ds-r1）" required />
-          <div class="form-row">
-            <select v-model="editingModel.role">
-              <option value="SMART">SMART</option>
-              <option value="FAST">FAST</option>
-              <option value="VISION">VISION</option>
-              <option value="LOCAL">LOCAL</option>
-            </select>
-            <input v-model="editingModel.provider" placeholder="供应商（如 siliconflow）" required />
-          </div>
-          <input v-model="editingModel.displayName" placeholder="显示名称" required />
-          <input v-model="editingModel.baseUrl" placeholder="Base URL（如 https://api.siliconflow.cn）" required />
-          <input v-model="editingModel.completionsPath" placeholder="路径（默认 /v1/chat/completions）" />
-          <input v-model="editingModel.modelName" placeholder="模型名（如 deepseek-ai/DeepSeek-V3）" required />
-          <input
-            v-model="editingModel.apiKey"
-            type="password"
-            autocomplete="off"
-            :placeholder="isNewModel ? 'API Key（AES-256-GCM 加密入库）' : '新 API Key（留空保持现有密钥）'"
-          />
-          <div class="form-checks">
-            <label><input type="checkbox" v-model="editingModel.supportsVision" /> 视觉</label>
-            <label><input type="checkbox" v-model="editingModel.supportsThinking" /> 思考</label>
-            <label><input type="checkbox" v-model="editingModel.isDefault" /> 设为默认</label>
-          </div>
-          <div class="model-actions">
-            <button type="submit" class="mini-btn accent" :disabled="savingModel">
-              {{ savingModel ? '保存中…' : '保存' }}
-            </button>
-            <button type="button" class="mini-btn" @click="editingModel = null">取消</button>
-          </div>
-        </form>
-
-        <div v-for="group in groupedModels" :key="group.role" class="role-group">
-          <div class="role-title">{{ group.label }}</div>
-          <div v-if="group.items.length === 0" class="empty-hint">暂无端点</div>
           <div
-            v-for="m in group.items"
-            :key="m.id"
-            class="model-card"
-            :class="{ default: m.isDefault }"
+            v-for="(item, idx) in messages"
+            :key="idx"
+            class="msg-row"
+            :class="item.role"
           >
-            <div class="model-head">
-              <div class="model-name">{{ m.displayName }}</div>
-              <span v-if="m.isDefault" class="badge primary">默认</span>
-            </div>
-            <div class="model-meta">
-              <code>{{ m.modelName }}</code>
-            </div>
-            <div class="model-tags">
-              <span class="badge" :class="m.apiKeyConfigured ? 'ok' : 'warn'">
-                {{ m.apiKeyConfigured ? (m.apiKeyMasked ? `就绪 ${m.apiKeyMasked}` : '就绪') : '未配 Key' }}
-              </span>
-              <span v-if="m.supportsVision" class="badge">视觉</span>
-              <span v-if="m.supportsThinking" class="badge">思考</span>
-            </div>
-            <div class="model-actions">
-              <button
-                class="mini-btn"
-                :disabled="m.isDefault"
-                @click="handleSetDefault(m.id)"
+            <div class="msg-bubble" :class="item.role">
+              <details
+                v-if="item.agentSteps && item.agentSteps.length > 0"
+                class="trace-pill"
+                :open="isLoading && idx === messages.length - 1"
               >
-                {{ m.isDefault ? '当前默认' : '设为默认' }}
-              </button>
-              <button
-                class="mini-btn accent"
-                :disabled="probingId === m.id"
-                @click="handleProbe(m.id)"
-              >
-                {{ probingId === m.id ? '测速中…' : '测速' }}
-              </button>
-              <button class="mini-btn" @click="openEditModel(m)">编辑</button>
-              <button
-                v-if="!m.isDefault"
-                class="mini-btn danger"
-                @click="handleDeleteModel(m)"
-              >
-                删除
-              </button>
-            </div>
-            <div
-              v-if="probeResults[m.id]"
-              class="probe-result"
-              :class="probeResults[m.id].ok ? 'ok' : 'err'"
-            >
-              {{
-                probeResults[m.id].ok
-                  ? `✅ ${probeResults[m.id].latencyMs} ms · ${probeResults[m.id].message}`
-                  : `❌ ${probeResults[m.id].message}`
-              }}
+                <summary>
+                  执行轨迹 · {{ item.agentSteps.filter((s) => s.type === 'tool_result').length }} 次工具调用
+                </summary>
+                <div class="trace-list">
+                  <div
+                    v-for="(ev, sIdx) in item.agentSteps"
+                    :key="sIdx"
+                    class="trace-item"
+                    :class="ev.type"
+                  >
+                    <span v-if="ev.type === 'step_start'">⏳ 第 {{ ev.step }}/{{ ev.maxSteps }} 步</span>
+                    <span v-else-if="ev.type === 'tool_call'">🔧 {{ ev.tool }} {{ ev.args }}</span>
+                    <span v-else-if="ev.type === 'tool_result'">
+                      ✅ {{ ev.tool }}（{{ ev.durationMs }}ms）{{ ev.result }}
+                    </span>
+                    <span v-else-if="ev.type === 'final'">🏁 完成（{{ ev.step }} 步）</span>
+                    <span v-else-if="ev.type === 'error'">❌ {{ ev.result }}</span>
+                  </div>
+                </div>
+                <pre v-if="item.rawActions && item.rawActions.length > 0" class="msg-json">{{
+                  JSON.stringify(item.rawActions, null, 2)
+                }}</pre>
+              </details>
+
+              <div class="msg-text">
+                {{ item.text || (isLoading && idx === messages.length - 1 ? '思考中…' : '') }}
+              </div>
+
+              <div v-if="item.role === 'ai' && item.seq != null" class="msg-meta">
+                <button
+                  class="rollback-link"
+                  :disabled="isLoading"
+                  @click="handleRollback(item.seq)"
+                >
+                  ↺ 撤回到此步
+                </button>
+              </div>
             </div>
           </div>
         </div>
-      </section>
-    </aside>
+
+        <div class="composer-wrap">
+          <div class="quick-chips">
+            <button
+              v-for="(q, idx) in QUICK_PROMPTS"
+              :key="idx"
+              class="chip"
+              :disabled="isLoading"
+              @click="sendQuickPrompt(q.text)"
+            >
+              {{ q.label }}
+            </button>
+          </div>
+          <form class="composer" @submit.prevent="handleSend">
+            <input
+              v-model="inputText"
+              type="text"
+              placeholder="给 GeoAI 发消息，例如：飞到杭州西湖 / 把线改红…"
+            />
+            <button type="submit" class="send-btn" :disabled="isLoading || !inputText.trim()">
+              {{ isLoading ? '…' : '↑' }}
+            </button>
+          </form>
+        </div>
+      </template>
+
+      <!-- 模型配置视图 -->
+      <template v-else>
+        <header class="pane-header">
+          <h2 class="pane-title">模型路由与测速</h2>
+          <div class="pane-actions">
+            <button class="ghost-btn accent" @click="openCreateModel">+ 新增</button>
+            <button class="ghost-btn" @click="centerView = 'chat'">返回对话</button>
+          </div>
+        </header>
+
+        <div class="models-scroll">
+          <div v-if="modelsError" class="error-banner">{{ modelsError }}</div>
+
+          <form v-if="editingModel" class="model-form" @submit.prevent="handleSaveModel">
+            <div class="form-title">{{ isNewModel ? '新增模型端点' : `编辑：${editingModel.id}` }}</div>
+            <input v-model="editingModel.id" :disabled="!isNewModel" placeholder="唯一 ID（如 my-ds）" required />
+            <div class="form-row">
+              <select v-model="editingModel.role">
+                <option value="SMART">SMART</option>
+                <option value="FAST">FAST</option>
+                <option value="VISION">VISION</option>
+                <option value="LOCAL">LOCAL</option>
+              </select>
+              <input v-model="editingModel.provider" placeholder="供应商" required />
+            </div>
+            <input v-model="editingModel.displayName" placeholder="显示名称" required />
+            <input v-model="editingModel.baseUrl" placeholder="Base URL" required />
+            <input v-model="editingModel.completionsPath" placeholder="路径（默认 /v1/chat/completions）" />
+            <input v-model="editingModel.modelName" placeholder="模型名" required />
+            <input
+              v-model="editingModel.apiKey"
+              type="password"
+              autocomplete="off"
+              :placeholder="isNewModel ? 'API Key（AES-256-GCM 加密入库）' : '新 API Key（留空保持原密钥）'"
+            />
+            <div class="form-checks">
+              <label><input type="checkbox" v-model="editingModel.supportsVision" /> 视觉</label>
+              <label><input type="checkbox" v-model="editingModel.supportsThinking" /> 思考</label>
+              <label><input type="checkbox" v-model="editingModel.isDefault" /> 设为默认</label>
+            </div>
+            <div class="card-actions">
+              <button type="submit" class="ghost-btn accent" :disabled="savingModel">
+                {{ savingModel ? '保存中…' : '保存' }}
+              </button>
+              <button type="button" class="ghost-btn" @click="editingModel = null">取消</button>
+            </div>
+          </form>
+
+          <div v-for="group in groupedModels" :key="group.role" class="role-group">
+            <div class="role-title">{{ group.label }}</div>
+            <div v-if="group.items.length === 0" class="empty-hint">暂无端点</div>
+            <div
+              v-for="m in group.items"
+              :key="m.id"
+              class="model-card"
+              :class="{ default: m.isDefault }"
+            >
+              <div class="model-head">
+                <span class="model-name">{{ m.displayName }}</span>
+                <span v-if="m.isDefault" class="badge primary">默认</span>
+              </div>
+              <div class="model-code"><code>{{ m.modelName }}</code></div>
+              <div class="model-tags">
+                <span class="badge" :class="m.apiKeyConfigured ? 'ok' : 'warn'">
+                  {{ m.apiKeyConfigured ? (m.apiKeyMasked ? `就绪 ${m.apiKeyMasked}` : '就绪') : '未配 Key' }}
+                </span>
+                <span v-if="m.supportsVision" class="badge">视觉</span>
+                <span v-if="m.supportsThinking" class="badge">思考</span>
+              </div>
+              <div class="card-actions">
+                <button class="ghost-btn" :disabled="m.isDefault" @click="handleSetDefault(m.id)">
+                  {{ m.isDefault ? '当前默认' : '设为默认' }}
+                </button>
+                <button
+                  class="ghost-btn accent"
+                  :disabled="probingId === m.id"
+                  @click="handleProbe(m.id)"
+                >
+                  {{ probingId === m.id ? '测速中…' : '测速' }}
+                </button>
+                <button class="ghost-btn" @click="openEditModel(m)">编辑</button>
+                <button v-if="!m.isDefault" class="ghost-btn danger" @click="handleDeleteModel(m)">
+                  删除
+                </button>
+              </div>
+              <div
+                v-if="probeResults[m.id]"
+                class="probe-result"
+                :class="probeResults[m.id].ok ? 'ok' : 'err'"
+              >
+                {{
+                  probeResults[m.id].ok
+                    ? `✅ ${probeResults[m.id].latencyMs} ms · ${probeResults[m.id].message}`
+                    : `❌ ${probeResults[m.id].message}`
+                }}
+              </div>
+            </div>
+          </div>
+        </div>
+      </template>
+    </section>
+
+    <!-- 3. 最右侧：干净无遮挡的 Cesium 地球 -->
+    <main ref="mapContainerRef" class="map-pane"></main>
   </div>
 </template>
 
 <style scoped>
-.stage {
-  position: relative;
+.workspace {
+  display: flex;
   width: 100vw;
   height: 100vh;
   overflow: hidden;
-  background: #020617;
+  background: #171717;
+  color: #ececec;
   font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
 }
 
-.map-canvas {
-  width: 100%;
-  height: 100%;
+/* 1. 左侧会话边栏（ChatGPT / DeepSeek 风格） */
+.sidebar {
+  width: 224px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: #171717;
+  border-right: 1px solid #2a2a2a;
+  transition: width 0.18s ease;
 }
 
-.fab-expand {
-  position: absolute;
-  top: 16px;
-  left: 16px;
-  z-index: 20;
-  padding: 9px 14px;
-  border-radius: 999px;
-  border: 1px solid rgba(148, 163, 184, 0.35);
-  background: rgba(15, 23, 42, 0.78);
-  backdrop-filter: blur(14px);
-  color: #f1f5f9;
+.sidebar.collapsed {
+  width: 46px;
+}
+
+.sidebar-top {
+  height: 48px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.brand {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  color: #f5f5f5;
+}
+
+.collapse-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: #9ca3af;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.collapse-btn:hover {
+  background: #262626;
+  color: #f5f5f5;
+}
+
+.new-chat-btn {
+  margin: 4px 10px 10px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid #333;
+  background: #212121;
+  color: #f3f4f6;
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 500;
+  text-align: left;
   cursor: pointer;
 }
 
-.glass-panel {
-  position: absolute;
-  top: 14px;
-  left: 14px;
-  bottom: 14px;
-  width: 390px;
-  z-index: 20;
+.new-chat-btn:hover:not(:disabled) {
+  background: #2c2c2c;
+}
+
+.session-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 8px;
   display: flex;
   flex-direction: column;
-  border-radius: 16px;
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  background: rgba(15, 23, 42, 0.78);
-  backdrop-filter: blur(14px);
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
-  color: #e2e8f0;
-  overflow: hidden;
+  gap: 2px;
 }
 
-.panel-header {
-  padding: 14px 16px 10px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+.section-label {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  color: #737373;
+  font-weight: 600;
 }
 
-.header-top {
+.session-item {
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  color: #d4d4d4;
+  cursor: pointer;
+}
+
+.session-item:hover {
+  background: #242424;
+}
+
+.session-item.active {
+  background: #2b2b2b;
+  color: #ffffff;
+  font-weight: 500;
+}
+
+.session-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.session-del {
+  opacity: 0;
+  border: none;
+  background: transparent;
+  color: #a3a3a3;
+  font-size: 15px;
+  line-height: 1;
+  padding: 0 3px;
+  cursor: pointer;
+}
+
+.session-item:hover .session-del {
+  opacity: 1;
+}
+
+.session-del:hover {
+  color: #f87171;
+}
+
+.sidebar-footer {
+  padding: 10px;
+  border-top: 1px solid #262626;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
 }
 
-.panel-header h1 {
-  margin: 0;
-  font-size: 16px;
-  font-weight: 700;
-  letter-spacing: 0.2px;
+.footer-btn {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: #d4d4d4;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
 }
 
-.status-line {
-  margin-top: 4px;
-  display: inline-flex;
+.footer-btn:hover,
+.footer-btn.active {
+  background: #262626;
+  color: #ffffff;
+}
+
+.footer-status {
+  padding: 0 10px;
+  display: flex;
   align-items: center;
   gap: 6px;
   font-size: 11px;
-  color: #cbd5e1;
+  color: #8e8e8e;
   cursor: pointer;
+}
+
+.status-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .dot.ok {
   background: #22c55e;
-  box-shadow: 0 0 8px rgba(34, 197, 94, 0.7);
 }
 
 .dot.err {
   background: #ef4444;
 }
 
-.icon-btn {
-  padding: 4px 10px;
-  border-radius: 8px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: rgba(30, 41, 59, 0.65);
-  color: #cbd5e1;
-  font-size: 12px;
-  cursor: pointer;
-}
-
-.tabs {
-  margin-top: 10px;
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  padding: 3px;
-  background: rgba(2, 6, 23, 0.55);
-  border-radius: 10px;
-}
-
-.tabs button {
-  padding: 6px 0;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: #94a3b8;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.tabs button.active {
-  background: rgba(14, 165, 233, 0.25);
-  color: #f8fafc;
-  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.5);
-}
-
-.tab-body {
-  flex: 1;
-  min-height: 0;
+/* 2. 中间对话区 */
+.chat-pane {
+  width: 420px;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
+  background: #212121;
+  border-right: 1px solid #2e2e2e;
 }
 
-.toolbar {
+.pane-header {
+  height: 48px;
+  padding: 0 16px;
+  border-bottom: 1px solid #2c2c2c;
   display: flex;
-  gap: 6px;
-  padding: 6px 14px 4px;
-}
-
-.session-bar {
-  display: flex;
-  gap: 6px;
-  padding: 10px 14px 4px;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
-.session-select {
-  flex: 1;
-  min-width: 0;
-  padding: 5px 8px;
-  border-radius: 7px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: rgba(2, 6, 23, 0.72);
-  color: #f1f5f9;
-  font-size: 12px;
-  outline: none;
+.pane-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: #f5f5f5;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.msg-footer {
-  margin-top: 6px;
+.pane-actions {
   display: flex;
-  justify-content: flex-end;
-}
-
-.rollback-btn {
-  padding: 2px 8px;
-  border-radius: 6px;
-  border: 1px solid rgba(148, 163, 184, 0.24);
-  background: rgba(15, 23, 42, 0.65);
-  color: #94a3b8;
-  font-size: 10px;
-  cursor: pointer;
-}
-
-.rollback-btn:hover:not(:disabled) {
-  color: #bae6fd;
-  border-color: rgba(56, 189, 248, 0.45);
-}
-
-.quick-chips {
-  display: flex;
-  flex-wrap: wrap;
   gap: 6px;
-  padding: 6px 14px 10px;
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  flex-shrink: 0;
 }
 
-.chip {
-  padding: 4px 10px;
-  border-radius: 999px;
-  border: 1px solid rgba(56, 189, 248, 0.35);
-  background: rgba(14, 165, 233, 0.12);
-  color: #bae6fd;
-  font-size: 11px;
-  cursor: pointer;
-}
-
-.chip:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.mini-btn {
+.ghost-btn {
   padding: 4px 10px;
   border-radius: 7px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: rgba(30, 41, 59, 0.7);
-  color: #e2e8f0;
-  font-size: 11px;
+  border: 1px solid #383838;
+  background: #2a2a2a;
+  color: #e5e5e5;
+  font-size: 12px;
   cursor: pointer;
 }
 
-.mini-btn.accent {
-  border-color: rgba(56, 189, 248, 0.45);
-  background: rgba(2, 132, 199, 0.3);
-  color: #e0f2fe;
+.ghost-btn:hover:not(:disabled) {
+  background: #333333;
 }
 
-.mini-btn:disabled {
-  opacity: 0.5;
+.ghost-btn.accent {
+  border-color: #2563eb;
+  background: rgba(37, 99, 235, 0.22);
+  color: #bfdbfe;
+}
+
+.ghost-btn.danger {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.ghost-btn:disabled {
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
 .messages {
   flex: 1;
   overflow-y: auto;
-  padding: 12px 14px;
+  padding: 16px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 14px;
 }
 
-.msg {
-  padding: 10px 12px;
-  border-radius: 12px;
-  font-size: 13px;
-  line-height: 1.55;
+.msg-row {
+  display: flex;
+}
+
+.msg-row.user {
+  justify-content: flex-end;
+}
+
+.msg-row.ai {
+  justify-content: flex-start;
+}
+
+.msg-bubble {
+  font-size: 13.5px;
+  line-height: 1.6;
   white-space: pre-wrap;
+  word-break: break-word;
 }
 
-.msg.user {
-  align-self: flex-end;
-  max-width: 85%;
-  background: linear-gradient(135deg, #2563eb, #0284c7);
-  color: #fff;
+.msg-bubble.user {
+  max-width: 84%;
+  padding: 9px 14px;
+  border-radius: 16px;
+  background: #2f2f2f;
+  color: #ffffff;
 }
 
-.msg.ai {
-  align-self: flex-start;
-  max-width: 96%;
-  background: rgba(30, 41, 59, 0.78);
-  border: 1px solid rgba(148, 163, 184, 0.16);
+.msg-bubble.ai {
+  width: 100%;
+  padding: 2px 4px;
+  color: #e5e5e5;
 }
 
-.steps-box {
+.trace-pill {
   margin-bottom: 8px;
-  padding: 6px 8px;
-  border-radius: 8px;
-  background: rgba(2, 6, 23, 0.55);
-  border: 1px solid rgba(148, 163, 184, 0.18);
-  font-size: 11px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: #1a1a1a;
+  border: 1px solid #2e2e2e;
+  font-size: 11.5px;
 }
 
-.steps-box summary {
+.trace-pill summary {
   cursor: pointer;
-  color: #94a3b8;
+  color: #a3a3a3;
   user-select: none;
 }
 
-.steps-list {
+.trace-list {
   margin-top: 6px;
   display: flex;
   flex-direction: column;
   gap: 3px;
 }
 
-.step-item {
-  color: #94a3b8;
-  word-break: break-word;
+.trace-item {
+  color: #a3a3a3;
 }
 
-.step-item.tool_call {
-  color: #facc15;
+.trace-item.tool_call {
+  color: #fbbf24;
 }
 
-.step-item.tool_result {
+.trace-item.tool_result {
   color: #4ade80;
 }
 
-.step-item.final {
-  color: #38bdf8;
+.trace-item.final {
+  color: #60a5fa;
 }
 
-.step-item.error {
+.trace-item.error {
   color: #f87171;
 }
 
@@ -950,99 +1028,145 @@ function handleReset() {
   margin: 6px 0 0;
   padding: 6px 8px;
   border-radius: 6px;
-  background: #020617;
-  color: #38bdf8;
-  font-size: 10px;
+  background: #121212;
+  color: #7dd3fc;
+  font-size: 10.5px;
   overflow-x: auto;
   white-space: pre;
 }
 
-.input-bar {
-  display: flex;
-  gap: 8px;
-  padding: 10px 12px 12px;
-  border-top: 1px solid rgba(148, 163, 184, 0.16);
-  background: rgba(2, 6, 23, 0.45);
+.msg-meta {
+  margin-top: 6px;
 }
 
-.input-bar input {
-  flex: 1;
-  min-width: 0;
-  padding: 9px 11px;
-  border-radius: 9px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: rgba(15, 23, 42, 0.85);
-  color: #f8fafc;
-  font-size: 13px;
-  outline: none;
-}
-
-.input-bar input:focus {
-  border-color: #38bdf8;
-}
-
-.input-bar button {
-  padding: 0 14px;
+.rollback-link {
   border: none;
-  border-radius: 9px;
-  background: #0ea5e9;
-  color: #fff;
-  font-size: 13px;
-  font-weight: 600;
+  background: transparent;
+  padding: 0;
+  color: #737373;
+  font-size: 11px;
   cursor: pointer;
 }
 
-.input-bar button:disabled {
-  opacity: 0.55;
+.rollback-link:hover:not(:disabled) {
+  color: #d4d4d4;
+}
+
+/* 底部现代输入框 */
+.composer-wrap {
+  padding: 8px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #333;
+  background: #282828;
+  color: #cbd5e1;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chip:hover:not(:disabled) {
+  background: #323232;
+}
+
+.composer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 14px;
+  border-radius: 14px;
+  background: #2f2f2f;
+  border: 1px solid #3d3d3d;
+}
+
+.composer:focus-within {
+  border-color: #525252;
+}
+
+.composer input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: #ffffff;
+  font-size: 13.5px;
+  outline: none;
+}
+
+.send-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: none;
+  background: #ffffff;
+  color: #171717;
+  font-size: 16px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.send-btn:disabled {
+  background: #404040;
+  color: #737373;
   cursor: not-allowed;
 }
 
-.models-body {
+/* 模型配置视图 */
+.models-scroll {
+  flex: 1;
   overflow-y: auto;
-  padding: 12px 14px 16px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
   gap: 12px;
 }
 
-.models-toolbar {
-  display: flex;
-  gap: 6px;
-}
-
-.mini-btn.danger {
-  border-color: rgba(248, 113, 113, 0.45);
+.error-banner {
+  padding: 8px 10px;
+  border-radius: 8px;
   background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.4);
   color: #fecaca;
+  font-size: 12px;
 }
 
 .model-form {
-  padding: 10px 12px;
-  border-radius: 11px;
-  background: rgba(2, 6, 23, 0.72);
-  border: 1px solid rgba(56, 189, 248, 0.4);
+  padding: 12px;
+  border-radius: 10px;
+  background: #1a1a1a;
+  border: 1px solid #333;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .form-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: #bae6fd;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #f5f5f5;
 }
 
 .model-form input,
 .model-form select {
-  padding: 6px 8px;
+  padding: 7px 9px;
   border-radius: 7px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: rgba(15, 23, 42, 0.9);
-  color: #f8fafc;
+  border: 1px solid #383838;
+  background: #262626;
+  color: #f5f5f5;
   font-size: 12px;
   outline: none;
-}
-
-.model-form input:disabled {
-  opacity: 0.6;
 }
 
 .form-row {
@@ -1054,8 +1178,8 @@ function handleReset() {
 .form-checks {
   display: flex;
   gap: 12px;
-  font-size: 11px;
-  color: #cbd5e1;
+  font-size: 11.5px;
+  color: #d4d4d4;
 }
 
 .form-checks label {
@@ -1063,15 +1187,6 @@ function handleReset() {
   align-items: center;
   gap: 4px;
   cursor: pointer;
-}
-
-.error-banner {
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: rgba(239, 68, 68, 0.16);
-  border: 1px solid rgba(248, 113, 113, 0.45);
-  color: #fecaca;
-  font-size: 12px;
 }
 
 .role-group {
@@ -1083,35 +1198,33 @@ function handleReset() {
 .role-title {
   font-size: 11px;
   font-weight: 700;
-  color: #7dd3fc;
+  color: #9ca3af;
   letter-spacing: 0.4px;
 }
 
 .empty-hint {
-  font-size: 11px;
-  color: #64748b;
+  font-size: 11.5px;
+  color: #737373;
 }
 
 .model-card {
   padding: 10px 12px;
-  border-radius: 11px;
-  background: rgba(30, 41, 59, 0.65);
-  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 10px;
+  background: #282828;
+  border: 1px solid #343434;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .model-card.default {
-  border-color: rgba(56, 189, 248, 0.55);
-  background: rgba(14, 165, 233, 0.1);
+  border-color: #3b82f6;
 }
 
 .model-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 6px;
 }
 
 .model-name {
@@ -1119,9 +1232,9 @@ function handleReset() {
   font-weight: 600;
 }
 
-.model-meta code {
+.model-code code {
   font-size: 11px;
-  color: #94a3b8;
+  color: #9ca3af;
 }
 
 .model-tags {
@@ -1133,14 +1246,14 @@ function handleReset() {
 .badge {
   padding: 1px 7px;
   border-radius: 999px;
-  font-size: 10px;
-  background: rgba(148, 163, 184, 0.16);
-  color: #cbd5e1;
+  font-size: 10.5px;
+  background: #363636;
+  color: #d4d4d4;
 }
 
 .badge.primary {
-  background: rgba(14, 165, 233, 0.35);
-  color: #e0f2fe;
+  background: rgba(59, 130, 246, 0.25);
+  color: #93c5fd;
 }
 
 .badge.ok {
@@ -1149,19 +1262,18 @@ function handleReset() {
 }
 
 .badge.warn {
-  background: rgba(250, 204, 21, 0.2);
+  background: rgba(250, 204, 21, 0.18);
   color: #fde047;
 }
 
-.model-actions {
+.card-actions {
   display: flex;
   gap: 6px;
   margin-top: 2px;
 }
 
 .probe-result {
-  font-size: 11px;
-  line-height: 1.4;
+  font-size: 11.5px;
   word-break: break-word;
 }
 
@@ -1171,5 +1283,12 @@ function handleReset() {
 
 .probe-result.err {
   color: #f87171;
+}
+
+/* 3. 最右侧地球 */
+.map-pane {
+  flex: 1;
+  height: 100%;
+  min-width: 0;
 }
 </style>
