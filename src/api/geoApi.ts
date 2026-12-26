@@ -1,4 +1,9 @@
-import type { AgentEvent, AiHealthInfo } from '../types/geo'
+import type {
+  AgentEvent,
+  AiHealthInfo,
+  ModelEndpointView,
+  ModelProbeResult,
+} from '../types/geo'
 
 /**
  * 统一 HTTP / SSE 请求层。
@@ -6,7 +11,7 @@ import type { AgentEvent, AiHealthInfo } from '../types/geo'
  */
 
 /**
- * 1. 查询后端当前生效的模型配置（Profile / Model / Key 是否已配）
+ * 1. 查询后端当前生效的默认模型配置
  */
 export async function fetchAiHealth(): Promise<AiHealthInfo> {
   const response = await fetch('/api/ai/health')
@@ -17,8 +22,7 @@ export async function fetchAiHealth(): Promise<AiHealthInfo> {
 }
 
 /**
- * 2. 显式 Agent 循环流式接口（/api/geo/agent/stream）
- * 后端按 SSE 实时推送每一步 step_start / tool_call / tool_result / final / error JSON。
+ * 2. 一体化对话 + 地图指挥（显式 Agent 循环 SSE）
  */
 export async function streamGeoAgent(
   sessionId: string,
@@ -66,46 +70,42 @@ export async function streamGeoAgent(
 }
 
 /**
- * 3. 通用 SSE 流式对话接口（/api/ai/chat/stream）
+ * 3. 模型路由配置与测速接口（对应后端 com.learning.ai.llm.LlmController）
  */
-export async function streamAiChat(
-  sessionId: string,
-  message: string,
-  onChunk: (chunk: string) => void,
-): Promise<void> {
-  const response = await fetch('/api/ai/chat/stream', {
+export async function fetchModels(): Promise<ModelEndpointView[]> {
+  const response = await fetch('/api/llm/models')
+  if (!response.ok) {
+    throw new Error(`获取模型列表失败 (${response.status})`)
+  }
+  return (await response.json()) as ModelEndpointView[]
+}
+
+export async function setDefaultModel(id: string): Promise<ModelEndpointView[]> {
+  const response = await fetch(`/api/llm/models/${encodeURIComponent(id)}/default`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-    },
-    body: JSON.stringify({ sessionId, message }),
   })
-
-  if (!response.ok || !response.body) {
-    const errorText = await response.text()
-    throw new Error(`流式接口报错 (${response.status}): ${errorText}`)
+  if (!response.ok) {
+    throw new Error(`切换默认模型失败 (${response.status})`)
   }
+  return (await response.json()) as ModelEndpointView[]
+}
 
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder('utf-8')
-  let buffer = ''
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-
-    buffer += decoder.decode(value, { stream: true })
-    const lines = buffer.split('\n')
-    buffer = lines.pop() ?? ''
-
-    for (const line of lines) {
-      if (line.startsWith('data:')) {
-        const chunk = line.slice(5)
-        if (chunk) {
-          onChunk(chunk)
-        }
-      }
-    }
+export async function toggleModelEnabled(id: string): Promise<ModelEndpointView[]> {
+  const response = await fetch(`/api/llm/models/${encodeURIComponent(id)}/toggle`, {
+    method: 'POST',
+  })
+  if (!response.ok) {
+    throw new Error(`切换模型状态失败 (${response.status})`)
   }
+  return (await response.json()) as ModelEndpointView[]
+}
+
+export async function testModel(id: string): Promise<ModelProbeResult> {
+  const response = await fetch(`/api/llm/models/${encodeURIComponent(id)}/test`, {
+    method: 'POST',
+  })
+  if (!response.ok) {
+    throw new Error(`测速请求失败 (${response.status})`)
+  }
+  return (await response.json()) as ModelProbeResult
 }

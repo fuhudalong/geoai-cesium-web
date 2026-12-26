@@ -1,43 +1,92 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type * as Cesium from 'cesium'
-import { fetchAiHealth, streamAiChat, streamGeoAgent } from './api/geoApi'
+import {
+  fetchAiHealth,
+  fetchModels,
+  setDefaultModel,
+  streamGeoAgent,
+  testModel,
+} from './api/geoApi'
 import {
   clearMarkers,
   createMapViewer,
   executeMapActions,
   resetView,
 } from './map/cesiumViewer'
-import type { AiHealthInfo, ChatItem } from './types/geo'
+import type {
+  AiHealthInfo,
+  ChatItem,
+  ModelEndpointView,
+  ModelProbeResult,
+  ModelRole,
+} from './types/geo'
 
 /**
- * 页面主数据流：
- * 模式 A（geo 地图指挥）：输入 → POST /api/geo/command → 拿到 MapAction JSON → Cesium 执行动作
- * 模式 B（chat 流式问答）：输入 → POST /api/ai/chat/stream → SSE 逐字回调 → 左侧打字机显示
+ * 一体化 GeoAI 指挥台：
+ * - 右侧：100% 全屏 Cesium 地球（Viewer 保持在普通变量中，绝不放进 Vue ref()）
+ * - 左侧：悬浮毛玻璃面板，精简为 2 个 Tab：
+ *   1. 「对话」：问答与地图指挥合一，同一会话、同一记忆，步骤时间线可折叠
+ *   2. 「模型」：按 SMART / FAST / VISION / LOCAL 管理端点、切换默认模型与一键测速
  */
 
+const ROLE_ORDER: ModelRole[] = ['SMART', 'FAST', 'VISION', 'LOCAL']
+const ROLE_LABELS: Record<ModelRole, string> = {
+  SMART: 'SMART · 主思考/Agent',
+  FAST: 'FAST · 快速/摘要',
+  VISION: 'VISION · 视觉自检',
+  LOCAL: 'LOCAL · 本地离线',
+}
+
+const QUICK_PROMPTS = [
+  '切成 blueprint 蓝图风，调成黄昏并开启光照阴影，在北京城区圈一个青色多边形',
+  '标出北京故宫和上海东方明珠，连一条青色线，算一下直线距离，拉远看清全貌',
+  '切成 dark 暗黑指挥风，环境调成午夜',
+]
+
+const SESSION_ID = 'geo-unified-session'
+
 const mapContainerRef = ref<HTMLDivElement | null>(null)
-// Cesium Viewer 必须用普通变量，绝不放进 Vue 的 ref() 里
 let viewer: Cesium.Viewer | null = null
 
-const mode = ref<'geo' | 'chat'>('geo')
+const activeTab = ref<'chat' | 'models'>('chat')
+const panelCollapsed = ref(false)
+
 const health = ref<AiHealthInfo | null>(null)
 const healthError = ref<string | null>(null)
 
-const inputText = ref('标出北京故宫和上海东方明珠，连一条青色线，算一下直线距离，把视角拉到能看清整条线')
+const inputText = ref('')
 const isLoading = ref(false)
 const messages = ref<ChatItem[]>([
   {
     role: 'ai',
-    text: '你好！现在【地图指挥】已升级为 W2 多工具 Agent：一句话可自主连续调用标点、画线、测距、飞行等多个工具。',
+    text: '你好！这里已合并为一体化对话：直接问知识会直接回答，下地图指令会自动调用工具并实时驱动右侧地球。',
   },
 ])
+
+const models = ref<ModelEndpointView[]>([])
+const modelsError = ref<string | null>(null)
+const probeResults = ref<Record<string, ModelProbeResult>>({})
+const probingId = ref<string | null>(null)
+
+const activeSmartModel = computed(() => {
+  const smart = models.value.find((m) => m.role === 'SMART' && m.isDefault && m.enabled)
+  return smart ? smart.modelName : health.value?.model ?? '未连接'
+})
+
+const groupedModels = computed(() =>
+  ROLE_ORDER.map((role) => ({
+    role,
+    label: ROLE_LABELS[role],
+    items: models.value.filter((m) => m.role === role),
+  })),
+)
 
 onMounted(async () => {
   if (mapContainerRef.value) {
     viewer = createMapViewer(mapContainerRef.value)
   }
-  await refreshHealth()
+  await Promise.all([refreshHealth(), refreshModels()])
 })
 
 onBeforeUnmount(() => {
@@ -55,12 +104,50 @@ async function refreshHealth() {
   }
 }
 
-function switchMode(nextMode: 'geo' | 'chat') {
-  mode.value = nextMode
-  inputText.value =
-    nextMode === 'geo'
-      ? '标出北京故宫和上海东方明珠，连一条青色线，算一下直线距离，把视角拉到能看清整条线'
-      : '用 3 句话解释 Spring AI 的 ChatClient 和 Advisor 是怎么配合的'
+async function refreshModels() {
+  try {
+    models.value = await fetchModels()
+    modelsError.value = null
+  } catch (err) {
+    modelsError.value = err instanceof Error ? err.message : '加载模型失败'
+  }
+}
+
+async function openModelsTab() {
+  activeTab.value = 'models'
+  await refreshModels()
+}
+
+async function handleSetDefault(id: string) {
+  try {
+    models.value = await setDefaultModel(id)
+    modelsError.value = null
+  } catch (err) {
+    modelsError.value = err instanceof Error ? err.message : '切换失败'
+  }
+}
+
+async function handleProbe(id: string) {
+  probingId.value = id
+  try {
+    const res = await testModel(id)
+    probeResults.value[id] = res
+  } catch (err) {
+    probeResults.value[id] = {
+      id,
+      modelName: '',
+      ok: false,
+      latencyMs: 0,
+      message: err instanceof Error ? err.message : '测速失败',
+    }
+  } finally {
+    probingId.value = null
+  }
+}
+
+function sendQuickPrompt(prompt: string) {
+  inputText.value = prompt
+  void handleSend()
 }
 
 async function handleSend() {
@@ -71,41 +158,27 @@ async function handleSend() {
   inputText.value = ''
   isLoading.value = true
 
-  try {
-    if (mode.value === 'geo') {
-      // 显式 Agent 循环：先插入空气泡，边收 SSE 步骤事件边实时在地球上执行动作
-      const aiMsg: ChatItem = { role: 'ai', text: '', agentSteps: [], rawActions: [] }
-      messages.value.push(aiMsg)
-      const reactiveMsg = messages.value[messages.value.length - 1]
+  const aiMsg: ChatItem = { role: 'ai', text: '', agentSteps: [], rawActions: [] }
+  messages.value.push(aiMsg)
+  const reactiveMsg = messages.value[messages.value.length - 1]
 
-      await streamGeoAgent('geo-agent-session', text, (ev) => {
-        reactiveMsg.agentSteps!.push(ev)
-        if (ev.type === 'tool_result' && ev.actions && ev.actions.length > 0) {
-          reactiveMsg.rawActions!.push(...ev.actions)
-          if (viewer) {
-            executeMapActions(viewer, ev.actions)
-          }
-        } else if (ev.type === 'final') {
-          reactiveMsg.text = ev.reply ?? ''
-        } else if (ev.type === 'error') {
-          reactiveMsg.text = `Agent 执行异常：${ev.result ?? '未知错误'}`
+  try {
+    await streamGeoAgent(SESSION_ID, text, (ev) => {
+      reactiveMsg.agentSteps!.push(ev)
+      if (ev.type === 'tool_result' && ev.actions && ev.actions.length > 0) {
+        reactiveMsg.rawActions!.push(...ev.actions)
+        if (viewer) {
+          executeMapActions(viewer, ev.actions)
         }
-      })
-    } else {
-      // 流式问答：先插入一条空消息，再在 onChunk 回调里不断往 .text 上追加字符
-      const aiMsg: ChatItem = { role: 'ai', text: '' }
-      messages.value.push(aiMsg)
-      const reactiveMsg = messages.value[messages.value.length - 1]
-      await streamAiChat('w1-stream-session', text, (chunk) => {
-        reactiveMsg.text += chunk
-      })
-    }
+      } else if (ev.type === 'final') {
+        reactiveMsg.text = ev.reply ?? ''
+      } else if (ev.type === 'error') {
+        reactiveMsg.text = `执行异常：${ev.result ?? '未知错误'}`
+      }
+    })
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err)
-    messages.value.push({
-      role: 'ai',
-      text: `请求失败：${errMsg}（请按 F12 查看 Network 面板并确认后端 8080 端口已启动）`,
-    })
+    reactiveMsg.text = `请求失败：${errMsg}（请按 F12 检查 Network 并确认后端 8080 已启动）`
   } finally {
     isLoading.value = false
   }
@@ -121,189 +194,362 @@ function handleReset() {
 </script>
 
 <template>
-  <div class="layout">
-    <aside class="panel">
+  <div class="stage">
+    <main ref="mapContainerRef" class="map-canvas"></main>
+
+    <button
+      v-if="panelCollapsed"
+      class="fab-expand"
+      @click="panelCollapsed = false"
+      title="展开控制面板"
+    >
+      展开 GeoAI
+    </button>
+
+    <aside v-else class="glass-panel">
       <header class="panel-header">
-        <h1>GeoAI Cesium 学习台</h1>
-        <div class="health-badge" @click="refreshHealth" title="点击刷新后端状态">
-          <template v-if="health">
-            <span class="dot ok"></span>
-            <span>{{ health.profile }} · {{ health.model }}</span>
-            <span v-if="!health.apiKeyConfigured" class="warn">（未配Key）</span>
-          </template>
-          <template v-else>
-            <span class="dot err"></span>
-            <span>后端未连接（{{ healthError ?? '检查8080端口' }}）</span>
-          </template>
-        </div>
-      </header>
-
-      <div class="mode-tabs">
-        <button
-          :class="{ active: mode === 'geo' }"
-          @click="switchMode('geo')"
-        >
-          地图指挥（JSON）
-        </button>
-        <button
-          :class="{ active: mode === 'chat' }"
-          @click="switchMode('chat')"
-        >
-          流式问答（SSE）
-        </button>
-      </div>
-
-      <div class="quick-actions">
-        <button @click="handleReset">回到中国视角</button>
-        <button @click="handleClear">清空标注</button>
-      </div>
-
-      <div class="messages">
-        <div
-          v-for="(item, idx) in messages"
-          :key="idx"
-          class="msg"
-          :class="item.role"
-        >
-          <div v-if="item.agentSteps && item.agentSteps.length > 0" class="agent-steps">
-            <div v-for="(ev, sIdx) in item.agentSteps" :key="sIdx" class="step-item" :class="ev.type">
-              <span v-if="ev.type === 'step_start'">⏳ 第 {{ ev.step }}/{{ ev.maxSteps }} 步思考中…</span>
-              <span v-else-if="ev.type === 'tool_call'">🔧 调用 <b>{{ ev.tool }}</b> {{ ev.args }}</span>
-              <span v-else-if="ev.type === 'tool_result'">
-                ✅ {{ ev.tool }}（{{ ev.durationMs }}ms）{{ ev.result }}
-              </span>
-              <span v-else-if="ev.type === 'final'">🏁 完成（共 {{ ev.step }} 步）</span>
-              <span v-else-if="ev.type === 'error'">❌ {{ ev.result }}</span>
+        <div class="header-top">
+          <div>
+            <h1>GeoAI 指挥台</h1>
+            <div class="status-line" @click="refreshHealth" title="点击刷新后端状态">
+              <span class="dot" :class="health ? 'ok' : 'err'"></span>
+              <span v-if="health">{{ activeSmartModel }}</span>
+              <span v-else>{{ healthError ?? '后端未连接' }}</span>
             </div>
           </div>
-          <div class="msg-text">{{ item.text }}</div>
-          <pre v-if="item.rawActions && item.rawActions.length > 0" class="msg-json">{{
-            JSON.stringify(item.rawActions, null, 2)
-          }}</pre>
+          <button class="icon-btn" @click="panelCollapsed = true" title="收起面板">收起</button>
         </div>
-      </div>
 
-      <form class="input-bar" @submit.prevent="handleSend">
-        <input
-          v-model="inputText"
-          type="text"
-          :placeholder="
-            mode === 'geo'
-              ? '输入地理指令，例如：飞到成都宽窄巷子'
-              : '输入任意技术问题，体验 SSE 打字机效果'
-          "
-        />
-        <button type="submit" :disabled="isLoading">
-          {{ isLoading ? '执行中...' : '发送' }}
-        </button>
-      </form>
+        <nav class="tabs">
+          <button :class="{ active: activeTab === 'chat' }" @click="activeTab = 'chat'">
+            对话
+          </button>
+          <button :class="{ active: activeTab === 'models' }" @click="openModelsTab">
+            模型
+          </button>
+        </nav>
+      </header>
+
+      <!-- Tab 1：一体化对话 + 地图指挥 -->
+      <section v-if="activeTab === 'chat'" class="tab-body">
+        <div class="toolbar">
+          <button class="mini-btn" @click="handleReset">复位视角</button>
+          <button class="mini-btn" @click="handleClear">清空图层</button>
+        </div>
+
+        <div class="quick-chips">
+          <button
+            v-for="(p, idx) in QUICK_PROMPTS"
+            :key="idx"
+            class="chip"
+            :disabled="isLoading"
+            @click="sendQuickPrompt(p)"
+          >
+            {{ idx === 0 ? '蓝图黄昏' : idx === 1 ? '京沪连线测距' : '暗黑午夜' }}
+          </button>
+        </div>
+
+        <div class="messages">
+          <div v-for="(item, idx) in messages" :key="idx" class="msg" :class="item.role">
+            <details
+              v-if="item.agentSteps && item.agentSteps.length > 0"
+              class="steps-box"
+              :open="isLoading && idx === messages.length - 1"
+            >
+              <summary>
+                执行轨迹（{{
+                  item.agentSteps.filter((s) => s.type === 'tool_result').length
+                }}
+                次工具调用）
+              </summary>
+              <div class="steps-list">
+                <div
+                  v-for="(ev, sIdx) in item.agentSteps"
+                  :key="sIdx"
+                  class="step-item"
+                  :class="ev.type"
+                >
+                  <span v-if="ev.type === 'step_start'">⏳ 第 {{ ev.step }}/{{ ev.maxSteps }} 步</span>
+                  <span v-else-if="ev.type === 'tool_call'">🔧 {{ ev.tool }} {{ ev.args }}</span>
+                  <span v-else-if="ev.type === 'tool_result'">
+                    ✅ {{ ev.tool }}（{{ ev.durationMs }}ms）{{ ev.result }}
+                  </span>
+                  <span v-else-if="ev.type === 'final'">🏁 完成（{{ ev.step }} 步）</span>
+                  <span v-else-if="ev.type === 'error'">❌ {{ ev.result }}</span>
+                </div>
+              </div>
+              <pre v-if="item.rawActions && item.rawActions.length > 0" class="msg-json">{{
+                JSON.stringify(item.rawActions, null, 2)
+              }}</pre>
+            </details>
+            <div class="msg-text">{{ item.text || (isLoading && idx === messages.length - 1 ? '思考中…' : '') }}</div>
+          </div>
+        </div>
+
+        <form class="input-bar" @submit.prevent="handleSend">
+          <input
+            v-model="inputText"
+            type="text"
+            placeholder="提问或下指令，例如：飞到杭州西湖 / 故宫哪年建的"
+          />
+          <button type="submit" :disabled="isLoading">
+            {{ isLoading ? '执行中' : '发送' }}
+          </button>
+        </form>
+      </section>
+
+      <!-- Tab 2：模型路由与连通性测速 -->
+      <section v-else class="tab-body models-body">
+        <div v-if="modelsError" class="error-banner">{{ modelsError }}</div>
+
+        <div v-for="group in groupedModels" :key="group.role" class="role-group">
+          <div class="role-title">{{ group.label }}</div>
+          <div v-if="group.items.length === 0" class="empty-hint">暂无端点</div>
+          <div
+            v-for="m in group.items"
+            :key="m.id"
+            class="model-card"
+            :class="{ default: m.isDefault }"
+          >
+            <div class="model-head">
+              <div class="model-name">{{ m.displayName }}</div>
+              <span v-if="m.isDefault" class="badge primary">默认</span>
+            </div>
+            <div class="model-meta">
+              <code>{{ m.modelName }}</code>
+            </div>
+            <div class="model-tags">
+              <span class="badge" :class="m.apiKeyConfigured ? 'ok' : 'warn'">
+                {{ m.apiKeyConfigured ? '就绪' : `缺 ${m.apiKeyEnv}` }}
+              </span>
+              <span v-if="m.supportsVision" class="badge">视觉</span>
+              <span v-if="m.supportsThinking" class="badge">思考</span>
+            </div>
+            <div class="model-actions">
+              <button
+                class="mini-btn"
+                :disabled="m.isDefault"
+                @click="handleSetDefault(m.id)"
+              >
+                {{ m.isDefault ? '当前默认' : '设为默认' }}
+              </button>
+              <button
+                class="mini-btn accent"
+                :disabled="probingId === m.id"
+                @click="handleProbe(m.id)"
+              >
+                {{ probingId === m.id ? '测速中…' : '测速' }}
+              </button>
+            </div>
+            <div
+              v-if="probeResults[m.id]"
+              class="probe-result"
+              :class="probeResults[m.id].ok ? 'ok' : 'err'"
+            >
+              {{
+                probeResults[m.id].ok
+                  ? `✅ ${probeResults[m.id].latencyMs} ms · ${probeResults[m.id].message}`
+                  : `❌ ${probeResults[m.id].message}`
+              }}
+            </div>
+          </div>
+        </div>
+      </section>
     </aside>
-
-    <main ref="mapContainerRef" class="map-container"></main>
   </div>
 </template>
 
 <style scoped>
-.layout {
-  display: flex;
+.stage {
+  position: relative;
   width: 100vw;
   height: 100vh;
   overflow: hidden;
-  font-family: 'Segoe UI', system-ui, sans-serif;
+  background: #020617;
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
 }
 
-.panel {
-  width: 380px;
+.map-canvas {
+  width: 100%;
+  height: 100%;
+}
+
+.fab-expand {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  z-index: 20;
+  padding: 9px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.78);
+  backdrop-filter: blur(14px);
+  color: #f1f5f9;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.glass-panel {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  bottom: 14px;
+  width: 390px;
+  z-index: 20;
   display: flex;
   flex-direction: column;
-  background: #0f172a;
+  border-radius: 16px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(15, 23, 42, 0.78);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
   color: #e2e8f0;
-  border-right: 1px solid #334155;
+  overflow: hidden;
 }
 
 .panel-header {
-  padding: 14px 16px;
-  border-bottom: 1px solid #334155;
+  padding: 14px 16px 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+}
+
+.header-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
 }
 
 .panel-header h1 {
   margin: 0;
-  font-size: 17px;
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
 }
 
-.health-badge {
-  margin-top: 6px;
+.status-line {
+  margin-top: 4px;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 11px;
   color: #cbd5e1;
   cursor: pointer;
 }
 
 .dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
 }
 
 .dot.ok {
   background: #22c55e;
+  box-shadow: 0 0 8px rgba(34, 197, 94, 0.7);
 }
 
 .dot.err {
   background: #ef4444;
 }
 
-.warn {
-  color: #facc15;
+.icon-btn {
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(30, 41, 59, 0.65);
+  color: #cbd5e1;
+  font-size: 12px;
+  cursor: pointer;
 }
 
-.mode-tabs {
+.tabs {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 3px;
+  background: rgba(2, 6, 23, 0.55);
+  border-radius: 10px;
+}
+
+.tabs button {
+  padding: 6px 0;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tabs button.active {
+  background: rgba(14, 165, 233, 0.25);
+  color: #f8fafc;
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.5);
+}
+
+.tab-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.toolbar {
   display: flex;
   gap: 6px;
-  padding: 10px 16px 0;
+  padding: 10px 14px 4px;
 }
 
-.mode-tabs button {
-  flex: 1;
-  padding: 7px 10px;
-  font-size: 12px;
-  border: 1px solid #334155;
-  border-radius: 6px;
-  background: #1e293b;
-  color: #94a3b8;
-  cursor: pointer;
-}
-
-.mode-tabs button.active {
-  background: #0284c7;
-  border-color: #38bdf8;
-  color: #fff;
-  font-weight: 600;
-}
-
-.quick-actions {
+.quick-chips {
   display: flex;
-  gap: 8px;
-  padding: 10px 16px;
-  border-bottom: 1px solid #1e293b;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 14px 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
 }
 
-.quick-actions button {
-  padding: 5px 10px;
-  font-size: 12px;
-  border: 1px solid #475569;
-  border-radius: 6px;
-  background: #1e293b;
-  color: #e2e8f0;
+.chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(14, 165, 233, 0.12);
+  color: #bae6fd;
+  font-size: 11px;
   cursor: pointer;
+}
+
+.chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.mini-btn {
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(30, 41, 59, 0.7);
+  color: #e2e8f0;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.mini-btn.accent {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(2, 132, 199, 0.3);
+  color: #e0f2fe;
+}
+
+.mini-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .messages {
   flex: 1;
   overflow-y: auto;
-  padding: 14px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -311,7 +557,7 @@ function handleReset() {
 
 .msg {
   padding: 10px 12px;
-  border-radius: 8px;
+  border-radius: 12px;
   font-size: 13px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -319,37 +565,35 @@ function handleReset() {
 
 .msg.user {
   align-self: flex-end;
-  background: #2563eb;
-  color: #fff;
   max-width: 85%;
+  background: linear-gradient(135deg, #2563eb, #0284c7);
+  color: #fff;
 }
 
 .msg.ai {
   align-self: flex-start;
-  background: #1e293b;
-  color: #e2e8f0;
-  max-width: 95%;
+  max-width: 96%;
+  background: rgba(30, 41, 59, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.16);
 }
 
-.msg-json {
-  margin: 8px 0 0;
-  padding: 8px;
-  background: #020617;
-  border-radius: 6px;
-  font-size: 11px;
-  color: #38bdf8;
-  overflow-x: auto;
-  white-space: pre;
-}
-
-.agent-steps {
+.steps-box {
   margin-bottom: 8px;
   padding: 6px 8px;
-  background: #0b1220;
-  border: 1px solid #334155;
-  border-radius: 6px;
+  border-radius: 8px;
+  background: rgba(2, 6, 23, 0.55);
+  border: 1px solid rgba(148, 163, 184, 0.18);
   font-size: 11px;
-  line-height: 1.5;
+}
+
+.steps-box summary {
+  cursor: pointer;
+  color: #94a3b8;
+  user-select: none;
+}
+
+.steps-list {
+  margin-top: 6px;
   display: flex;
   flex-direction: column;
   gap: 3px;
@@ -376,41 +620,168 @@ function handleReset() {
   color: #f87171;
 }
 
+.msg-json {
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #020617;
+  color: #38bdf8;
+  font-size: 10px;
+  overflow-x: auto;
+  white-space: pre;
+}
+
 .input-bar {
   display: flex;
   gap: 8px;
-  padding: 12px;
-  border-top: 1px solid #334155;
+  padding: 10px 12px 12px;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(2, 6, 23, 0.45);
 }
 
 .input-bar input {
   flex: 1;
-  padding: 8px 10px;
-  border-radius: 6px;
-  border: 1px solid #475569;
-  background: #020617;
-  color: #fff;
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(15, 23, 42, 0.85);
+  color: #f8fafc;
   font-size: 13px;
+  outline: none;
+}
+
+.input-bar input:focus {
+  border-color: #38bdf8;
 }
 
 .input-bar button {
-  padding: 8px 14px;
+  padding: 0 14px;
   border: none;
-  border-radius: 6px;
+  border-radius: 9px;
   background: #0ea5e9;
   color: #fff;
+  font-size: 13px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .input-bar button:disabled {
-  opacity: 0.6;
+  opacity: 0.55;
   cursor: not-allowed;
 }
 
-.map-container {
-  flex: 1;
-  height: 100%;
-  min-width: 0;
+.models-body {
+  overflow-y: auto;
+  padding: 12px 14px 16px;
+  gap: 12px;
+}
+
+.error-banner {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.16);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #fecaca;
+  font-size: 12px;
+}
+
+.role-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.role-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #7dd3fc;
+  letter-spacing: 0.4px;
+}
+
+.empty-hint {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.model-card {
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: rgba(30, 41, 59, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.model-card.default {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: rgba(14, 165, 233, 0.1);
+}
+
+.model-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.model-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.model-meta code {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.model-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: rgba(148, 163, 184, 0.16);
+  color: #cbd5e1;
+}
+
+.badge.primary {
+  background: rgba(14, 165, 233, 0.35);
+  color: #e0f2fe;
+}
+
+.badge.ok {
+  background: rgba(34, 197, 94, 0.2);
+  color: #86efac;
+}
+
+.badge.warn {
+  background: rgba(250, 204, 21, 0.2);
+  color: #fde047;
+}
+
+.model-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.probe-result {
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.probe-result.ok {
+  color: #4ade80;
+}
+
+.probe-result.err {
+  color: #f87171;
 }
 </style>

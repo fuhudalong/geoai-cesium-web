@@ -51,6 +51,34 @@ export interface AiHealthInfo {
   apiKeyConfigured: boolean
 }
 
+export type ModelRole = 'SMART' | 'FAST' | 'VISION' | 'LOCAL'
+
+export interface ModelEndpointView {
+  id: string
+  role: ModelRole
+  provider: string
+  displayName: string
+  baseUrl: string
+  completionsPath: string
+  modelName: string
+  apiKeyEnv: string | null
+  apiKeyConfigured: boolean
+  supportsThinking: boolean
+  supportsVision: boolean
+  enabled: boolean
+  isDefault: boolean
+  priority: number
+  updatedAt: string | null
+}
+
+export interface ModelProbeResult {
+  id: string
+  modelName: string
+  ok: boolean
+  latencyMs: number
+  message: string
+}
+
 export interface ChatItem {
   role: 'user' | 'ai'
   text: string
