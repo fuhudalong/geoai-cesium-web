@@ -5,6 +5,8 @@ export type MapActionType =
   | 'FLY_TO'
   | 'ADD_MARKER'
   | 'ADD_GEOJSON'
+  | 'UPDATE_ENTITY'
+  | 'REMOVE_ENTITY'
   | 'UPDATE_STYLE'
   | 'SET_ENVIRONMENT'
   | 'CLEAR_MARKERS'
@@ -12,6 +14,7 @@ export type MapActionType =
 
 export interface MapAction {
   action: MapActionType
+  entityId?: string | null
   lng: number | null
   lat: number | null
   height: number | null
@@ -33,6 +36,7 @@ export type AgentEventType =
 
 export interface AgentEvent {
   type: AgentEventType
+  seq: number | null
   step: number | null
   maxSteps: number | null
   tool: string | null
@@ -41,6 +45,29 @@ export interface AgentEvent {
   durationMs: number | null
   reply: string | null
   actions: MapAction[] | null
+}
+
+export interface SessionView {
+  sessionId: string
+  title: string
+  createdAt: string
+  updatedAt: string
+}
+
+export interface HistoryEventView {
+  entryId: string
+  seq: number
+  runId: string | null
+  eventType: string
+  content: string | null
+  payload: Record<string, unknown> | null
+  createdAt: string
+}
+
+export interface SessionDetailView {
+  session: SessionView
+  events: HistoryEventView[]
+  replayActions: MapAction[]
 }
 
 export interface AiHealthInfo {
@@ -100,6 +127,7 @@ export interface ModelProbeResult {
 export interface ChatItem {
   role: 'user' | 'ai'
   text: string
+  seq?: number | null
   rawActions?: MapAction[]
   agentSteps?: AgentEvent[]
 }

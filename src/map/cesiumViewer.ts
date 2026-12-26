@@ -17,6 +17,10 @@ const DEFAULT_CHINA_VIEW = {
   height: 4_500_000,
 }
 
+// 按后端分配的 entityId 索引前端 Cesium 实体与 GeoJSON 图层，支持精准更新与单删
+const markerRegistry = new Map<string, Cesium.Entity>()
+const geoJsonRegistry = new Map<string, Cesium.GeoJsonDataSource>()
+
 /**
  * 根据环境构造底图图层组合（支持 3 种来源，按优先级自动降级）：
  * 1. 若配置了 VITE_CUSTOM_TILE_URL：走本地/内网自定义 XYZ 瓦片（全离线）
@@ -145,11 +149,19 @@ export function addMarker(
   lat: number,
   label: string,
   colorName = 'red',
+  entityId?: string | null,
 ) {
   const cssColor = Cesium.Color.fromCssColorString(colorName)
   const safeColor = cssColor ?? Cesium.Color.RED
 
-  viewer.entities.add({
+  if (entityId && markerRegistry.has(entityId)) {
+    const old = markerRegistry.get(entityId)!
+    viewer.entities.remove(old)
+    markerRegistry.delete(entityId)
+  }
+
+  const entity = viewer.entities.add({
+    id: entityId ?? undefined,
     position: Cesium.Cartesian3.fromDegrees(lng, lat),
     point: {
       pixelSize: 12,
@@ -168,6 +180,10 @@ export function addMarker(
       pixelOffset: new Cesium.Cartesian2(0, -16),
     },
   })
+
+  if (entityId) {
+    markerRegistry.set(entityId, entity)
+  }
 }
 
 /**
@@ -178,8 +194,15 @@ export function addGeoJson(
   geojson: Record<string, unknown>,
   label?: string | null,
   colorName = 'cyan',
+  entityId?: string | null,
 ) {
   const safeColor = Cesium.Color.fromCssColorString(colorName) ?? Cesium.Color.CYAN
+
+  if (entityId && geoJsonRegistry.has(entityId)) {
+    const oldDs = geoJsonRegistry.get(entityId)!
+    viewer.dataSources.remove(oldDs, true)
+    geoJsonRegistry.delete(entityId)
+  }
 
   void Cesium.GeoJsonDataSource.load(geojson, {
     stroke: safeColor,
@@ -190,12 +213,18 @@ export function addGeoJson(
   })
     .then((dataSource) => {
       dataSource.name = label ?? 'GeoJSON 图层'
-      // 线宽在 WebGL 下使用统一高亮材质，避免细线不易察觉
       for (const entity of dataSource.entities.values) {
         if (entity.polyline) {
           entity.polyline.width = new Cesium.ConstantProperty(4)
           entity.polyline.material = new Cesium.ColorMaterialProperty(safeColor)
         }
+        if (entity.polygon) {
+          entity.polygon.material = new Cesium.ColorMaterialProperty(safeColor.withAlpha(0.35))
+          entity.polygon.outlineColor = new Cesium.ConstantProperty(safeColor)
+        }
+      }
+      if (entityId) {
+        geoJsonRegistry.set(entityId, dataSource)
       }
       return viewer.dataSources.add(dataSource)
     })
@@ -205,11 +234,71 @@ export function addGeoJson(
 }
 
 /**
+ * 3c. 按 entityId 精准修改已有实体的颜色或名称
+ */
+export function updateEntity(
+  entityId: string,
+  colorName?: string | null,
+  newLabel?: string | null,
+) {
+  const safeColor = colorName ? Cesium.Color.fromCssColorString(colorName) : undefined
+
+  const marker = markerRegistry.get(entityId)
+  if (marker) {
+    if (safeColor && marker.point) {
+      marker.point.color = new Cesium.ConstantProperty(safeColor)
+    }
+    if (newLabel && marker.label) {
+      marker.label.text = new Cesium.ConstantProperty(newLabel)
+    }
+    return
+  }
+
+  const ds = geoJsonRegistry.get(entityId)
+  if (ds) {
+    if (newLabel) ds.name = newLabel
+    if (safeColor) {
+      for (const entity of ds.entities.values) {
+        if (entity.polyline) {
+          entity.polyline.material = new Cesium.ColorMaterialProperty(safeColor)
+        }
+        if (entity.polygon) {
+          entity.polygon.material = new Cesium.ColorMaterialProperty(safeColor.withAlpha(0.35))
+          entity.polygon.outlineColor = new Cesium.ConstantProperty(safeColor)
+        }
+        if (entity.point) {
+          entity.point.color = new Cesium.ConstantProperty(safeColor)
+        }
+      }
+    }
+  }
+}
+
+/**
+ * 3d. 按 entityId 精准删除单个实体
+ */
+export function removeEntity(viewer: Cesium.Viewer, entityId: string) {
+  const marker = markerRegistry.get(entityId)
+  if (marker) {
+    viewer.entities.remove(marker)
+    markerRegistry.delete(entityId)
+    return
+  }
+  const ds = geoJsonRegistry.get(entityId)
+  if (ds) {
+    viewer.dataSources.remove(ds, true)
+    geoJsonRegistry.delete(entityId)
+  }
+}
+
+/**
  * 4. 清空所有标注与 GeoJSON 图层
  */
 export function clearMarkers(viewer: Cesium.Viewer) {
   viewer.entities.removeAll()
   viewer.dataSources.removeAll(true)
+  markerRegistry.clear()
+  geoJsonRegistry.clear()
 }
 
 /**
@@ -298,7 +387,14 @@ export function executeMapAction(viewer: Cesium.Viewer, action: MapAction) {
     case 'FLY_TO':
       if (action.lng != null && action.lat != null) {
         if (action.label) {
-          addMarker(viewer, action.lng, action.lat, action.label, action.color ?? 'red')
+          addMarker(
+            viewer,
+            action.lng,
+            action.lat,
+            action.label,
+            action.color ?? 'red',
+            action.entityId,
+          )
         }
         flyToLocation(viewer, action.lng, action.lat, action.height ?? 50_000)
       }
@@ -312,13 +408,26 @@ export function executeMapAction(viewer: Cesium.Viewer, action: MapAction) {
           action.lat,
           action.label ?? '标注点',
           action.color ?? 'yellow',
+          action.entityId,
         )
       }
       break
 
     case 'ADD_GEOJSON':
       if (action.geojson) {
-        addGeoJson(viewer, action.geojson, action.label, action.color ?? 'cyan')
+        addGeoJson(viewer, action.geojson, action.label, action.color ?? 'cyan', action.entityId)
+      }
+      break
+
+    case 'UPDATE_ENTITY':
+      if (action.entityId) {
+        updateEntity(action.entityId, action.color, action.label)
+      }
+      break
+
+    case 'REMOVE_ENTITY':
+      if (action.entityId) {
+        removeEntity(viewer, action.entityId)
       }
       break
 

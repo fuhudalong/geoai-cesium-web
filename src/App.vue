@@ -2,9 +2,14 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type * as Cesium from 'cesium'
 import {
+  createSession,
   deleteModel,
+  deleteSessionApi,
   fetchAiHealth,
   fetchModels,
+  fetchSessionDetail,
+  fetchSessions,
+  rollbackSession,
   setDefaultModel,
   streamGeoAgent,
   testModel,
@@ -19,10 +24,13 @@ import {
 import type {
   AiHealthInfo,
   ChatItem,
+  HistoryEventView,
   ModelEndpointUpsertRequest,
   ModelEndpointView,
   ModelProbeResult,
   ModelRole,
+  SessionDetailView,
+  SessionView,
 } from './types/geo'
 
 /**
@@ -47,7 +55,10 @@ const QUICK_PROMPTS = [
   '切成 dark 暗黑指挥风，环境调成午夜',
 ]
 
-const SESSION_ID = 'geo-unified-session'
+const WELCOME_MSG: ChatItem = {
+  role: 'ai',
+  text: '你好！这里已接通多会话与后端场景重放：刷新不丢对话和地球，点任意回复下方的「撤回到此步」即可让对话和地球一起时间倒流。',
+}
 
 const mapContainerRef = ref<HTMLDivElement | null>(null)
 let viewer: Cesium.Viewer | null = null
@@ -58,14 +69,12 @@ const panelCollapsed = ref(false)
 const health = ref<AiHealthInfo | null>(null)
 const healthError = ref<string | null>(null)
 
+const sessions = ref<SessionView[]>([])
+const currentSessionId = ref<string>('')
+
 const inputText = ref('')
 const isLoading = ref(false)
-const messages = ref<ChatItem[]>([
-  {
-    role: 'ai',
-    text: '你好！这里已合并为一体化对话：直接问知识会直接回答，下地图指令会自动调用工具并实时驱动右侧地球。',
-  },
-])
+const messages = ref<ChatItem[]>([WELCOME_MSG])
 
 const models = ref<ModelEndpointView[]>([])
 const modelsError = ref<string | null>(null)
@@ -93,8 +102,127 @@ onMounted(async () => {
   if (mapContainerRef.value) {
     viewer = createMapViewer(mapContainerRef.value)
   }
-  await Promise.all([refreshHealth(), refreshModels()])
+  await Promise.all([refreshHealth(), refreshModels(), initSessions()])
 })
+
+function buildMessagesFromHistory(events: HistoryEventView[]): ChatItem[] {
+  if (!events.length) return [WELCOME_MSG]
+  const list: ChatItem[] = []
+  let pendingSteps: ChatItem['agentSteps'] = []
+  for (const ev of events) {
+    if (ev.eventType === 'USER_MESSAGE') {
+      pendingSteps = []
+      list.push({ role: 'user', text: ev.content ?? '', seq: ev.seq })
+    } else if (ev.eventType === 'TOOL_CALL') {
+      pendingSteps.push({
+        type: 'tool_call',
+        seq: ev.seq,
+        step: typeof ev.payload?.step === 'number' ? ev.payload.step : null,
+        maxSteps: null,
+        tool: typeof ev.payload?.tool === 'string' ? ev.payload.tool : ev.content,
+        args: typeof ev.payload?.args === 'string' ? ev.payload.args : '',
+        result: null,
+        durationMs: null,
+        reply: null,
+        actions: null,
+      })
+    } else if (ev.eventType === 'TOOL_RESULT') {
+      pendingSteps.push({
+        type: 'tool_result',
+        seq: ev.seq,
+        step: typeof ev.payload?.step === 'number' ? ev.payload.step : null,
+        maxSteps: null,
+        tool: typeof ev.payload?.tool === 'string' ? ev.payload.tool : 'tool',
+        args: null,
+        result: ev.content ?? '',
+        durationMs: typeof ev.payload?.durationMs === 'number' ? ev.payload.durationMs : null,
+        reply: null,
+        actions: null,
+      })
+    } else if (ev.eventType === 'FINAL') {
+      list.push({
+        role: 'ai',
+        text: ev.content ?? '',
+        seq: ev.seq,
+        agentSteps: pendingSteps.length ? [...pendingSteps] : undefined,
+      })
+      pendingSteps = []
+    }
+  }
+  return list.length ? list : [WELCOME_MSG]
+}
+
+function applySessionDetail(detail: SessionDetailView) {
+  currentSessionId.value = detail.session.sessionId
+  messages.value = buildMessagesFromHistory(detail.events)
+  if (viewer) {
+    executeMapActions(viewer, detail.replayActions)
+  }
+}
+
+async function initSessions() {
+  try {
+    const list = await fetchSessions()
+    sessions.value = list
+    if (list.length > 0) {
+      const detail = await fetchSessionDetail(list[0].sessionId)
+      applySessionDetail(detail)
+    } else {
+      const created = await createSession()
+      sessions.value = [created]
+      currentSessionId.value = created.sessionId
+      messages.value = [WELCOME_MSG]
+    }
+  } catch (err) {
+    console.warn('[GeoAI] 初始化会话失败:', err)
+  }
+}
+
+async function handleSelectSession(sessionId: string) {
+  if (!sessionId || isLoading.value) return
+  try {
+    const detail = await fetchSessionDetail(sessionId)
+    applySessionDetail(detail)
+  } catch (err) {
+    console.error('[GeoAI] 切换会话失败:', err)
+  }
+}
+
+async function handleCreateSession() {
+  if (isLoading.value) return
+  try {
+    const created = await createSession()
+    sessions.value = [created, ...sessions.value]
+    currentSessionId.value = created.sessionId
+    messages.value = [WELCOME_MSG]
+    if (viewer) {
+      clearMarkers(viewer)
+      resetView(viewer)
+    }
+  } catch (err) {
+    console.error('[GeoAI] 新建会话失败:', err)
+  }
+}
+
+async function handleDeleteCurrentSession() {
+  if (!currentSessionId.value || isLoading.value) return
+  try {
+    await deleteSessionApi(currentSessionId.value)
+    await initSessions()
+  } catch (err) {
+    console.error('[GeoAI] 删除会话失败:', err)
+  }
+}
+
+async function handleRollback(seq: number) {
+  if (!currentSessionId.value || isLoading.value) return
+  try {
+    const detail = await rollbackSession(currentSessionId.value, seq)
+    applySessionDetail(detail)
+  } catch (err) {
+    console.error('[GeoAI] 撤回失败:', err)
+  }
+}
 
 onBeforeUnmount(() => {
   viewer?.destroy()
@@ -235,7 +363,12 @@ async function handleSend() {
   const reactiveMsg = messages.value[messages.value.length - 1]
 
   try {
-    await streamGeoAgent(SESSION_ID, text, (ev) => {
+    if (!currentSessionId.value) {
+      const created = await createSession()
+      sessions.value = [created, ...sessions.value]
+      currentSessionId.value = created.sessionId
+    }
+    await streamGeoAgent(currentSessionId.value, text, (ev) => {
       reactiveMsg.agentSteps!.push(ev)
       if (ev.type === 'tool_result' && ev.actions && ev.actions.length > 0) {
         reactiveMsg.rawActions!.push(...ev.actions)
@@ -244,10 +377,12 @@ async function handleSend() {
         }
       } else if (ev.type === 'final') {
         reactiveMsg.text = ev.reply ?? ''
+        reactiveMsg.seq = ev.seq
       } else if (ev.type === 'error') {
         reactiveMsg.text = `执行异常：${ev.result ?? '未知错误'}`
       }
     })
+    sessions.value = await fetchSessions()
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err)
     reactiveMsg.text = `请求失败：${errMsg}（请按 F12 检查 Network 并确认后端 8080 已启动）`
@@ -304,6 +439,28 @@ function handleReset() {
 
       <!-- Tab 1：一体化对话 + 地图指挥 -->
       <section v-if="activeTab === 'chat'" class="tab-body">
+        <div class="session-bar">
+          <select
+            class="session-select"
+            :value="currentSessionId"
+            :disabled="isLoading"
+            @change="handleSelectSession(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="s in sessions" :key="s.sessionId" :value="s.sessionId">
+              {{ s.title }}
+            </option>
+          </select>
+          <button class="mini-btn accent" :disabled="isLoading" @click="handleCreateSession">+ 新会话</button>
+          <button
+            v-if="sessions.length > 1"
+            class="mini-btn danger"
+            :disabled="isLoading"
+            @click="handleDeleteCurrentSession"
+          >
+            删
+          </button>
+        </div>
+
         <div class="toolbar">
           <button class="mini-btn" @click="handleReset">复位视角</button>
           <button class="mini-btn" @click="handleClear">清空图层</button>
@@ -355,6 +512,15 @@ function handleReset() {
               }}</pre>
             </details>
             <div class="msg-text">{{ item.text || (isLoading && idx === messages.length - 1 ? '思考中…' : '') }}</div>
+            <div v-if="item.role === 'ai' && item.seq != null" class="msg-footer">
+              <button
+                class="rollback-btn"
+                :disabled="isLoading"
+                @click="handleRollback(item.seq)"
+              >
+                ↺ 撤回到此步 (seq {{ item.seq }})
+              </button>
+            </div>
           </div>
         </div>
 
@@ -619,7 +785,47 @@ function handleReset() {
 .toolbar {
   display: flex;
   gap: 6px;
+  padding: 6px 14px 4px;
+}
+
+.session-bar {
+  display: flex;
+  gap: 6px;
   padding: 10px 14px 4px;
+  align-items: center;
+}
+
+.session-select {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(2, 6, 23, 0.72);
+  color: #f1f5f9;
+  font-size: 12px;
+  outline: none;
+}
+
+.msg-footer {
+  margin-top: 6px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+.rollback-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(15, 23, 42, 0.65);
+  color: #94a3b8;
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.rollback-btn:hover:not(:disabled) {
+  color: #bae6fd;
+  border-color: rgba(56, 189, 248, 0.45);
 }
 
 .quick-chips {

@@ -4,6 +4,8 @@ import type {
   ModelEndpointUpsertRequest,
   ModelEndpointView,
   ModelProbeResult,
+  SessionDetailView,
+  SessionView,
 } from '../types/geo'
 
 /**
@@ -141,4 +143,58 @@ export async function deleteModel(id: string): Promise<ModelEndpointView[]> {
     throw new Error(msg)
   }
   return (await response.json()) as ModelEndpointView[]
+}
+
+/**
+ * 4. 多会话管理、历史恢复与线性撤回接口（对应后端 SessionController）
+ */
+export async function fetchSessions(): Promise<SessionView[]> {
+  const response = await fetch('/api/sessions')
+  if (!response.ok) {
+    throw new Error(`获取会话列表失败 (${response.status})`)
+  }
+  return (await response.json()) as SessionView[]
+}
+
+export async function createSession(title?: string): Promise<SessionView> {
+  const response = await fetch('/api/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(title ? { title } : {}),
+  })
+  if (!response.ok) {
+    throw new Error(`新建会话失败 (${response.status})`)
+  }
+  return (await response.json()) as SessionView
+}
+
+export async function fetchSessionDetail(sessionId: string): Promise<SessionDetailView> {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`)
+  if (!response.ok) {
+    throw new Error(`加载会话详情失败 (${response.status})`)
+  }
+  return (await response.json()) as SessionDetailView
+}
+
+export async function rollbackSession(
+  sessionId: string,
+  seq: number,
+): Promise<SessionDetailView> {
+  const response = await fetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/rollback?seq=${seq}`,
+    { method: 'POST' },
+  )
+  if (!response.ok) {
+    throw new Error(`撤回失败 (${response.status})`)
+  }
+  return (await response.json()) as SessionDetailView
+}
+
+export async function deleteSessionApi(sessionId: string): Promise<void> {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+    method: 'DELETE',
+  })
+  if (!response.ok) {
+    throw new Error(`删除会话失败 (${response.status})`)
+  }
 }
