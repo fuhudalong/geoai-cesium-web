@@ -7,6 +7,7 @@ export type MapActionType =
   | 'ADD_GEOJSON'
   | 'UPDATE_ENTITY'
   | 'REMOVE_ENTITY'
+  | 'SWITCH_BASEMAP'
   | 'UPDATE_STYLE'
   | 'SET_ENVIRONMENT'
   | 'CLEAR_MARKERS'

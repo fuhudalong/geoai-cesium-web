@@ -20,6 +20,7 @@ const DEFAULT_CHINA_VIEW = {
 // 按后端分配的 entityId 索引前端 Cesium 实体与 GeoJSON 图层，支持精准更新与单删
 const markerRegistry = new Map<string, Cesium.Entity>()
 const geoJsonRegistry = new Map<string, Cesium.GeoJsonDataSource>()
+let currentBasemapStyle: Record<string, unknown> = { theme: 'default' }
 
 /**
  * 根据环境构造底图图层组合（支持 3 种来源，按优先级自动降级）：
@@ -326,9 +327,99 @@ const BASEMAP_PRESETS: Record<
 }
 
 /**
+ * 5a. 动态切换地球底图瓦片源（支持内置高德影像/电子路网/OSM/Carto暗黑/ArcGIS/天地图，以及任意自定义 XYZ 瓦片 URL）
+ */
+export function switchBasemap(viewer: Cesium.Viewer, spec: Record<string, unknown>) {
+  const provider = typeof spec.provider === 'string' ? spec.provider.trim().toLowerCase() : 'default'
+  const customUrl = typeof spec.customUrl === 'string' ? spec.customUrl.trim() : ''
+
+  let base: Cesium.ImageryProvider
+  let labelOverlay: Cesium.ImageryProvider | undefined
+  let sourceName: string
+
+  if (provider === 'custom' && (customUrl.startsWith('http://') || customUrl.startsWith('https://'))) {
+    base = new Cesium.UrlTemplateImageryProvider({ url: customUrl })
+    sourceName = `自定义底图 (${customUrl})`
+  } else if (provider === 'amap_road') {
+    base = new Cesium.UrlTemplateImageryProvider({
+      url: 'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}',
+      subdomains: ['1', '2', '3', '4'],
+      maximumLevel: 18,
+    })
+    sourceName = '高德电子街道图'
+  } else if (provider === 'amap_satellite') {
+    base = new Cesium.UrlTemplateImageryProvider({
+      url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
+      subdomains: ['1', '2', '3', '4'],
+      maximumLevel: 18,
+    })
+    labelOverlay = new Cesium.UrlTemplateImageryProvider({
+      url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}',
+      subdomains: ['1', '2', '3', '4'],
+      maximumLevel: 18,
+    })
+    sourceName = '高德卫星影像 + 中文注记'
+  } else if (provider === 'osm') {
+    base = new Cesium.OpenStreetMapImageryProvider({
+      url: 'https://tile.openstreetmap.org/',
+    })
+    sourceName = 'OpenStreetMap (WGS84)'
+  } else if (provider === 'carto_dark') {
+    base = new Cesium.UrlTemplateImageryProvider({
+      url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
+      subdomains: ['a', 'b', 'c', 'd'],
+      maximumLevel: 19,
+    })
+    sourceName = 'CartoDB Dark Matter (WGS84)'
+  } else if (provider === 'arcgis_satellite') {
+    base = new Cesium.UrlTemplateImageryProvider({
+      url: 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+      maximumLevel: 19,
+    })
+    sourceName = 'ArcGIS World Imagery (WGS84)'
+  } else if (provider === 'tianditu') {
+    const tdtTk = import.meta.env.VITE_TIANDITU_TK?.trim()
+    if (tdtTk) {
+      base = new Cesium.UrlTemplateImageryProvider({
+        url: `https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
+        subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
+        maximumLevel: 18,
+      })
+      labelOverlay = new Cesium.UrlTemplateImageryProvider({
+        url: `https://t{s}.tianditu.gov.cn/DataServer?T=cia_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
+        subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
+        maximumLevel: 18,
+      })
+      sourceName = '天地图影像 + 注记 (WGS84)'
+    } else {
+      console.warn('[GeoAI] 未配置 VITE_TIANDITU_TK，自动回退默认底图')
+      const fallback = buildBaseProviders()
+      base = fallback.base
+      labelOverlay = fallback.labelOverlay
+      sourceName = fallback.sourceName
+    }
+  } else {
+    const def = buildBaseProviders()
+    base = def.base
+    labelOverlay = def.labelOverlay
+    sourceName = def.sourceName
+  }
+
+  viewer.imageryLayers.removeAll(true)
+  viewer.imageryLayers.addImageryProvider(base)
+  if (labelOverlay) {
+    viewer.imageryLayers.addImageryProvider(labelOverlay)
+  }
+  // 重新应用当前已激活的底图滤镜风格，避免换底图后滤镜丢失
+  updateBasemapStyle(viewer, currentBasemapStyle)
+  console.log(`[GeoAI] 已切换底图源: ${sourceName}`)
+}
+
+/**
  * 5b. 动态调整底图配色与滤镜（无需重启或重新拉瓦片，毫秒级生效）
  */
 export function updateBasemapStyle(viewer: Cesium.Viewer, style: Record<string, unknown>) {
+  currentBasemapStyle = { ...style }
   const theme = typeof style.theme === 'string' ? style.theme.toLowerCase() : 'default'
   const preset = BASEMAP_PRESETS[theme] ?? BASEMAP_PRESETS.default
 
@@ -428,6 +519,12 @@ export function executeMapAction(viewer: Cesium.Viewer, action: MapAction) {
     case 'REMOVE_ENTITY':
       if (action.entityId) {
         removeEntity(viewer, action.entityId)
+      }
+      break
+
+    case 'SWITCH_BASEMAP':
+      if (action.style) {
+        switchBasemap(viewer, action.style)
       }
       break
 
