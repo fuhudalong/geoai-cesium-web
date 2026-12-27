@@ -130,6 +130,19 @@ function buildMessagesFromHistory(events: HistoryEventView[]): ChatItem[] {
     if (ev.eventType === 'USER_MESSAGE') {
       pendingSteps = []
       list.push({ role: 'user', text: ev.content ?? '', seq: ev.seq })
+    } else if (ev.eventType === 'THINKING') {
+      pendingSteps.push({
+        type: 'thinking',
+        seq: ev.seq,
+        step: typeof ev.payload?.step === 'number' ? ev.payload.step : null,
+        maxSteps: null,
+        tool: null,
+        args: null,
+        result: ev.content ?? '',
+        durationMs: typeof ev.payload?.durationMs === 'number' ? ev.payload.durationMs : null,
+        reply: null,
+        actions: null,
+      })
     } else if (ev.eventType === 'TOOL_CALL') {
       pendingSteps.push({
         type: 'tool_call',
@@ -399,6 +412,46 @@ async function handleSend() {
       currentSessionId.value = generateSessionId()
     }
     await streamGeoAgent(currentSessionId.value, text, (ev) => {
+      if (ev.type === 'thinking_delta') {
+        const chunk = ev.result ?? ''
+        if (!chunk) return
+        const existing = [...reactiveMsg.agentSteps!]
+          .reverse()
+          .find((s) => s.type === 'thinking' && s.step === ev.step)
+        if (existing) {
+          existing.result = (existing.result ?? '') + chunk
+        } else {
+          reactiveMsg.agentSteps!.push({
+            ...ev,
+            type: 'thinking',
+            result: chunk,
+          })
+        }
+        return
+      }
+
+      if (ev.type === 'thinking') {
+        const existing = [...reactiveMsg.agentSteps!]
+          .reverse()
+          .find((s) => s.type === 'thinking' && s.step === ev.step)
+        if (existing) {
+          existing.result = ev.result ?? existing.result
+          existing.durationMs = ev.durationMs
+        } else {
+          reactiveMsg.agentSteps!.push(ev)
+        }
+        // 若该步紧接着要调用工具，刚才流式写进正文草稿区的其实是调工具前的判断依据，已收拢入思考卡片，清空正文区等下一步正式输出
+        if (ev.tool === 'pre_tool') {
+          reactiveMsg.text = ''
+        }
+        return
+      }
+
+      if (ev.type === 'text_delta') {
+        reactiveMsg.text += ev.reply ?? ''
+        return
+      }
+
       reactiveMsg.agentSteps!.push(ev)
       if (ev.type === 'tool_result' && ev.actions && ev.actions.length > 0) {
         reactiveMsg.rawActions!.push(...ev.actions)
@@ -406,7 +459,7 @@ async function handleSend() {
           executeMapActions(viewer, ev.actions)
         }
       } else if (ev.type === 'final') {
-        reactiveMsg.text = ev.reply ?? ''
+        reactiveMsg.text = ev.reply ?? reactiveMsg.text
         reactiveMsg.seq = ev.seq
       } else if (ev.type === 'error') {
         reactiveMsg.text = `执行异常：${ev.result ?? '未知错误'}`
@@ -513,7 +566,9 @@ function handleReset() {
                 :open="isLoading && idx === messages.length - 1"
               >
                 <summary>
-                  执行轨迹 · {{ item.agentSteps.filter((s) => s.type === 'tool_result').length }} 次工具调用
+                  💭 思考与执行轨迹 ·
+                  {{ item.agentSteps.filter((s) => s.type === 'thinking').length }} 段思考 ·
+                  {{ item.agentSteps.filter((s) => s.type === 'tool_result').length }} 次工具调用
                 </summary>
                 <div class="trace-list">
                   <div
@@ -523,6 +578,12 @@ function handleReset() {
                     :class="ev.type"
                   >
                     <span v-if="ev.type === 'step_start'">⏳ 第 {{ ev.step }}/{{ ev.maxSteps }} 步</span>
+                    <div v-else-if="ev.type === 'thinking'" class="thinking-block">
+                      <div class="thinking-header">
+                        💭 思考过程<span v-if="ev.step">（第 {{ ev.step }} 步<template v-if="ev.durationMs"> · {{ ev.durationMs }}ms</template>）</span>
+                      </div>
+                      <div class="thinking-body">{{ ev.result }}</div>
+                    </div>
                     <span v-else-if="ev.type === 'tool_call'">🔧 {{ ev.tool }} {{ ev.args }}</span>
                     <span v-else-if="ev.type === 'tool_result'">
                       ✅ {{ ev.tool }}（{{ ev.durationMs }}ms）{{ ev.result }}
@@ -1016,6 +1077,29 @@ function handleReset() {
 
 .trace-item.tool_call {
   color: #fbbf24;
+}
+
+.thinking-block {
+  margin: 4px 0 6px;
+  padding: 6px 9px;
+  border-left: 2px solid #818cf8;
+  background: rgba(99, 102, 241, 0.08);
+  border-radius: 0 6px 6px 0;
+}
+
+.thinking-header {
+  font-size: 11px;
+  font-weight: 600;
+  color: #a5b4fc;
+  margin-bottom: 3px;
+}
+
+.thinking-body {
+  color: #d4d4d8;
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .trace-item.tool_result {

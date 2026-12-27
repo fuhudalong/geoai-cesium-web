@@ -30,6 +30,9 @@ export interface MapAction {
  */
 export type AgentEventType =
   | 'step_start'
+  | 'thinking_delta'
+  | 'thinking'
+  | 'text_delta'
   | 'tool_call'
   | 'tool_result'
   | 'final'
