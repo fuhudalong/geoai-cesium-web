@@ -156,18 +156,6 @@ export async function fetchSessions(): Promise<SessionView[]> {
   return (await response.json()) as SessionView[]
 }
 
-export async function createSession(title?: string): Promise<SessionView> {
-  const response = await fetch('/api/sessions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(title ? { title } : {}),
-  })
-  if (!response.ok) {
-    throw new Error(`新建会话失败 (${response.status})`)
-  }
-  return (await response.json()) as SessionView
-}
-
 export async function fetchSessionDetail(sessionId: string): Promise<SessionDetailView> {
   const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`)
   if (!response.ok) {

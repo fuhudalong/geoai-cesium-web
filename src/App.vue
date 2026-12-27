@@ -2,7 +2,6 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type * as Cesium from 'cesium'
 import {
-  createSession,
   deleteModel,
   deleteSessionApi,
   fetchAiHealth,
@@ -178,6 +177,27 @@ function applySessionDetail(detail: SessionDetailView) {
   }
 }
 
+function generateSessionId(): string {
+  const raw =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : Math.random().toString(36).slice(2, 10)
+  return `s-${raw.slice(0, 8)}`
+}
+
+/**
+ * 切入“草稿态新对话”：纯前端重置，不发 HTTP 请求、不往数据库插空会话；
+ * 等用户真正发出第一句话时再由后端 ensureSession 懒创建落库。
+ */
+function enterDraftSession() {
+  currentSessionId.value = ''
+  messages.value = [WELCOME_MSG]
+  if (viewer) {
+    clearMarkers(viewer)
+    resetView(viewer)
+  }
+}
+
 async function initSessions() {
   try {
     const list = await fetchSessions()
@@ -186,10 +206,7 @@ async function initSessions() {
       const detail = await fetchSessionDetail(list[0].sessionId)
       applySessionDetail(detail)
     } else {
-      const created = await createSession()
-      sessions.value = [created]
-      currentSessionId.value = created.sessionId
-      messages.value = [WELCOME_MSG]
+      enterDraftSession()
     }
   } catch (err) {
     console.warn('[GeoAI] 初始化会话失败:', err)
@@ -207,21 +224,10 @@ async function handleSelectSession(sessionId: string) {
   }
 }
 
-async function handleCreateSession() {
+function handleCreateSession() {
   if (isLoading.value) return
   centerView.value = 'chat'
-  try {
-    const created = await createSession()
-    sessions.value = [created, ...sessions.value]
-    currentSessionId.value = created.sessionId
-    messages.value = [WELCOME_MSG]
-    if (viewer) {
-      clearMarkers(viewer)
-      resetView(viewer)
-    }
-  } catch (err) {
-    console.error('[GeoAI] 新建会话失败:', err)
-  }
+  enterDraftSession()
 }
 
 async function handleDeleteSession(sessionId: string) {
@@ -387,10 +393,10 @@ async function handleSend() {
   const reactiveMsg = messages.value[messages.value.length - 1]
 
   try {
+    // 懒创建：如果当前处于草稿态（空 sessionId），在真正发消息这一刻分配 ID，
+    // 后端 AgentRunService -> ensureSession 会自动用第一句话作为标题落库
     if (!currentSessionId.value) {
-      const created = await createSession()
-      sessions.value = [created, ...sessions.value]
-      currentSessionId.value = created.sessionId
+      currentSessionId.value = generateSessionId()
     }
     await streamGeoAgent(currentSessionId.value, text, (ev) => {
       reactiveMsg.agentSteps!.push(ev)
