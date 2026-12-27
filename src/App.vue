@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { theme } from 'ant-design-vue'
 import type * as Cesium from 'cesium'
 import {
   deleteSessionApi,
@@ -31,6 +32,7 @@ import type {
  * 铁律：Cesium.Viewer 绝不放进 Vue 的 ref()/reactive()，仅作普通模块变量保存！
  */
 let viewer: Cesium.Viewer | null = null
+let activeAbortController: AbortController | null = null
 
 const WELCOME_MSG: ChatItem = {
   role: 'ai',
@@ -67,6 +69,8 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  activeAbortController?.abort()
+  activeAbortController = null
   viewer?.destroy()
   viewer = null
 })
@@ -237,6 +241,13 @@ async function toggleModelsView() {
   }
 }
 
+function handleCancelStream() {
+  if (activeAbortController) {
+    activeAbortController.abort()
+    activeAbortController = null
+  }
+}
+
 async function handleSend(text: string) {
   if (!text || isLoading.value) return
 
@@ -251,64 +262,82 @@ async function handleSend(text: string) {
   messages.value.push(aiMsg)
   const reactiveMsg = messages.value[messages.value.length - 1]
 
+  const controller = new AbortController()
+  activeAbortController = controller
+
   try {
     if (!currentSessionId.value) {
       currentSessionId.value = generateSessionId()
     }
-    await streamGeoAgent(currentSessionId.value, text, (ev) => {
-      if (ev.type === 'thinking_delta') {
-        const chunk = ev.result ?? ''
-        if (!chunk) return
-        const existing = [...reactiveMsg.agentSteps!]
-          .reverse()
-          .find((s) => s.type === 'thinking' && s.step === ev.step)
-        if (existing) {
-          existing.result = (existing.result ?? '') + chunk
-        } else {
-          reactiveMsg.agentSteps!.push({ ...ev, type: 'thinking', result: chunk })
+    await streamGeoAgent(
+      currentSessionId.value,
+      text,
+      (ev) => {
+        if (ev.type === 'thinking_delta') {
+          const chunk = ev.result ?? ''
+          if (!chunk) return
+          const existing = [...reactiveMsg.agentSteps!]
+            .reverse()
+            .find((s) => s.type === 'thinking' && s.step === ev.step)
+          if (existing) {
+            existing.result = (existing.result ?? '') + chunk
+          } else {
+            reactiveMsg.agentSteps!.push({ ...ev, type: 'thinking', result: chunk })
+          }
+          return
         }
-        return
-      }
 
-      if (ev.type === 'thinking') {
-        const existing = [...reactiveMsg.agentSteps!]
-          .reverse()
-          .find((s) => s.type === 'thinking' && s.step === ev.step)
-        if (existing) {
-          existing.result = ev.result ?? existing.result
-          existing.durationMs = ev.durationMs
-        } else {
-          reactiveMsg.agentSteps!.push(ev)
+        if (ev.type === 'thinking') {
+          const existing = [...reactiveMsg.agentSteps!]
+            .reverse()
+            .find((s) => s.type === 'thinking' && s.step === ev.step)
+          if (existing) {
+            existing.result = ev.result ?? existing.result
+            existing.durationMs = ev.durationMs
+          } else {
+            reactiveMsg.agentSteps!.push(ev)
+          }
+          if (ev.tool === 'pre_tool') {
+            reactiveMsg.text = ''
+          }
+          return
         }
-        if (ev.tool === 'pre_tool') {
-          reactiveMsg.text = ''
-        }
-        return
-      }
 
-      if (ev.type === 'text_delta') {
-        reactiveMsg.text += ev.reply ?? ''
-        return
-      }
-
-      reactiveMsg.agentSteps!.push(ev)
-      if (ev.type === 'tool_result' && ev.actions && ev.actions.length > 0) {
-        reactiveMsg.rawActions!.push(...ev.actions)
-        if (viewer) {
-          executeMapActions(viewer, ev.actions)
+        if (ev.type === 'text_delta') {
+          reactiveMsg.text += ev.reply ?? ''
+          return
         }
-      } else if (ev.type === 'final') {
-        reactiveMsg.text = ev.reply ?? reactiveMsg.text
-        reactiveMsg.seq = ev.seq
-      } else if (ev.type === 'error') {
-        reactiveMsg.text = `执行异常：${ev.result ?? '未知错误'}`
-      }
-    })
+
+        reactiveMsg.agentSteps!.push(ev)
+        if (ev.type === 'tool_result' && ev.actions && ev.actions.length > 0) {
+          reactiveMsg.rawActions!.push(...ev.actions)
+          if (viewer) {
+            executeMapActions(viewer, ev.actions)
+          }
+        } else if (ev.type === 'final') {
+          reactiveMsg.text = ev.reply ?? reactiveMsg.text
+          reactiveMsg.seq = ev.seq
+        } else if (ev.type === 'error') {
+          reactiveMsg.text = `执行异常：${ev.result ?? '未知错误'}`
+        }
+      },
+      controller.signal,
+    )
     sessions.value = await fetchSessions()
   } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err)
-    reactiveMsg.text = `请求失败：${errMsg}`
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      reactiveMsg.text = reactiveMsg.text
+        ? `${reactiveMsg.text}\n\n*(已手动停止生成)*`
+        : '已手动停止生成。'
+      sessions.value = await fetchSessions().catch(() => sessions.value)
+    } else {
+      const errMsg = err instanceof Error ? err.message : String(err)
+      reactiveMsg.text = `请求失败：${errMsg}`
+    }
   } finally {
+    if (activeAbortController === controller) {
+      activeAbortController = null
+    }
     isLoading.value = false
   }
 }
@@ -323,92 +352,95 @@ function handleReset() {
 </script>
 
 <template>
-  <div class="workspace">
-    <!-- 1. 左侧会话边栏 -->
-    <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
-      <div class="sidebar-top">
-        <span v-if="!sidebarCollapsed" class="brand">🌍 GeoAI</span>
-        <el-button size="small" text @click="sidebarCollapsed = !sidebarCollapsed">
-          {{ sidebarCollapsed ? '»' : '«' }}
-        </el-button>
-      </div>
-
-      <template v-if="!sidebarCollapsed">
-        <div class="new-btn-wrap">
-          <el-button
-            type="primary"
-            plain
-            style="width: 100%"
-            :disabled="isLoading"
-            @click="handleCreateSession"
-          >
-            ＋ 新建对话
-          </el-button>
+  <a-config-provider :theme="{ algorithm: theme.darkAlgorithm }">
+    <div class="workspace">
+      <!-- 1. 左侧会话边栏 -->
+      <aside class="sidebar" :class="{ collapsed: sidebarCollapsed }">
+        <div class="sidebar-top">
+          <span v-if="!sidebarCollapsed" class="brand">🌍 GeoAI</span>
+          <a-button size="small" type="text" @click="sidebarCollapsed = !sidebarCollapsed">
+            {{ sidebarCollapsed ? '»' : '«' }}
+          </a-button>
         </div>
 
-        <div class="session-list">
-          <div class="section-label">历史对话</div>
-          <div
-            v-for="s in sessions"
-            :key="s.sessionId"
-            class="session-item"
-            :class="{ active: s.sessionId === currentSessionId && centerView === 'chat' }"
-            @click="handleSelectSession(s.sessionId)"
-          >
-            <span class="session-title" :title="s.title">{{ s.title }}</span>
-            <button
-              class="session-del"
-              title="删除会话"
+        <template v-if="!sidebarCollapsed">
+          <div class="new-btn-wrap">
+            <a-button
+              type="primary"
+              ghost
+              block
               :disabled="isLoading"
-              @click.stop="handleDeleteSession(s.sessionId)"
+              @click="handleCreateSession"
             >
-              ×
-            </button>
+              ＋ 新建对话
+            </a-button>
           </div>
-        </div>
 
-        <div class="sidebar-footer">
-          <el-button
-            size="small"
-            :type="centerView === 'models' ? 'primary' : 'default'"
-            plain
-            style="width: 100%"
-            @click="toggleModelsView"
-          >
-            ⚙ 模型配置
-          </el-button>
-          <div class="footer-status" @click="refreshHealth" title="点击刷新后端状态">
-            <span class="dot" :class="health ? 'ok' : 'err'"></span>
-            <span class="status-text">{{ health ? activeSmartModel : (healthError ?? '未连接') }}</span>
+          <div class="session-list">
+            <div class="section-label">历史对话</div>
+            <div
+              v-for="s in sessions"
+              :key="s.sessionId"
+              class="session-item"
+              :class="{ active: s.sessionId === currentSessionId && centerView === 'chat' }"
+              @click="handleSelectSession(s.sessionId)"
+            >
+              <span class="session-title" :title="s.title">{{ s.title }}</span>
+              <button
+                class="session-del"
+                title="删除会话"
+                :disabled="isLoading"
+                @click.stop="handleDeleteSession(s.sessionId)"
+              >
+                ×
+              </button>
+            </div>
           </div>
-        </div>
-      </template>
-    </aside>
 
-    <!-- 2. 中间栏：Element-Plus-X 对话面板 / 模型路由配置面板 -->
-    <section class="center-pane">
-      <ChatPane
-        v-if="centerView === 'chat'"
-        :session-title="currentSessionTitle"
-        :messages="messages"
-        :is-loading="isLoading"
-        @send="handleSend"
-        @rollback="handleRollback"
-        @reset-view="handleReset"
-        @clear-markers="handleClear"
-      />
-      <ModelConfigPane
-        v-else
-        :models="models"
-        @update:models="models = $event"
-        @back="centerView = 'chat'"
-        @health-refresh="refreshHealth"
-      />
-    </section>
+          <div class="sidebar-footer">
+            <a-button
+              size="small"
+              :type="centerView === 'models' ? 'primary' : 'default'"
+              ghost
+              block
+              @click="toggleModelsView"
+            >
+              ⚙ 模型配置
+            </a-button>
+            <div class="footer-status" @click="refreshHealth" title="点击刷新后端状态">
+              <span class="dot" :class="health ? 'ok' : 'err'"></span>
+              <span class="status-text">{{ health ? activeSmartModel : (healthError ?? '未连接') }}</span>
+            </div>
+          </div>
+        </template>
+      </aside>
 
-    <!-- 3. 右侧：干净无遮挡的 Cesium 三维地球 -->
-    <main ref="mapContainerRef" class="map-pane"></main>
-  </div>
+      <!-- 2. 中间栏：Ant Design X Vue 对话面板 / 模型路由配置面板 -->
+      <section class="center-pane">
+        <ChatPane
+          v-if="centerView === 'chat'"
+          :session-title="currentSessionTitle"
+          :messages="messages"
+          :is-loading="isLoading"
+          @send="handleSend"
+          @cancel="handleCancelStream"
+          @rollback="handleRollback"
+          @reset-view="handleReset"
+          @clear-markers="handleClear"
+        />
+        <ModelConfigPane
+          v-else
+          :models="models"
+          @update:models="models = $event"
+          @back="centerView = 'chat'"
+          @health-refresh="refreshHealth"
+        />
+      </section>
+
+      <!-- 3. 右侧：干净无遮挡的 Cesium 三维地球 -->
+      <main ref="mapContainerRef" class="map-pane"></main>
+    </div>
+  </a-config-provider>
 </template>
 
 <style scoped>

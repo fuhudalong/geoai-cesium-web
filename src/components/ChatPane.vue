@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue'
+import { h, nextTick, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import DOMPurify from 'dompurify'
-import { Bubble, Thinking, XSender } from 'vue-element-plus-x'
+import { Bubble, Sender, Think } from 'ant-design-x-vue'
 import type { AgentEvent, ChatItem } from '../types/geo'
 
 const props = defineProps<{
@@ -13,6 +13,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'send', text: string): void
+  (e: 'cancel'): void
   (e: 'rollback', seq: number): void
   (e: 'resetView'): void
   (e: 'clearMarkers'): void
@@ -31,12 +32,12 @@ const md = new MarkdownIt({
   breaks: true,
 })
 
+const inputValue = ref('')
 const scrollContainerRef = ref<HTMLElement | null>(null)
-const senderRef = ref<InstanceType<typeof XSender> | null>(null)
 
-function renderMarkdown(raw: string): string {
-  if (!raw) return ''
-  return DOMPurify.sanitize(md.render(raw))
+function renderMarkdownVNode(content: string) {
+  const html = DOMPurify.sanitize(md.render(content || ''))
+  return h('div', { class: 'md-body', innerHTML: html })
 }
 
 function extractThinkingText(steps?: AgentEvent[]): string {
@@ -54,21 +55,14 @@ function extractToolEvents(steps?: AgentEvent[]): AgentEvent[] {
   )
 }
 
-function thinkingStatus(item: ChatItem, idx: number): 'thinking' | 'end' | 'error' {
-  const hasErr = item.agentSteps?.some((s) => s.type === 'error')
-  if (hasErr) return 'error'
-  if (props.isLoading && idx === props.messages.length - 1 && !item.text) {
-    return 'thinking'
-  }
-  return 'end'
+function isThinkingNow(item: ChatItem, idx: number): boolean {
+  return props.isLoading && idx === props.messages.length - 1 && !item.text
 }
 
-function handleSenderSubmit() {
-  if (props.isLoading || !senderRef.value) return
-  const val = senderRef.value.getModelValue()
-  const text = (val?.text ?? '').trim()
-  if (!text) return
-  senderRef.value.onClear()
+function handleSubmit(message: string) {
+  const text = (message || inputValue.value).trim()
+  if (!text || props.isLoading) return
+  inputValue.value = ''
   emit('send', text)
 }
 
@@ -78,7 +72,11 @@ function handleQuickSend(text: string) {
 }
 
 watch(
-  () => [props.messages.length, props.messages[props.messages.length - 1]?.text, props.messages[props.messages.length - 1]?.agentSteps?.length],
+  () => [
+    props.messages.length,
+    props.messages[props.messages.length - 1]?.text,
+    props.messages[props.messages.length - 1]?.agentSteps?.length,
+  ],
   async () => {
     await nextTick()
     if (scrollContainerRef.value) {
@@ -93,8 +91,8 @@ watch(
     <header class="pane-header">
       <h2 class="pane-title" :title="sessionTitle">{{ sessionTitle }}</h2>
       <div class="pane-actions">
-        <el-button size="small" text @click="emit('resetView')">复位视角</el-button>
-        <el-button size="small" text @click="emit('clearMarkers')">清空标绘</el-button>
+        <a-button size="small" type="text" @click="emit('resetView')">复位视角</a-button>
+        <a-button size="small" type="text" @click="emit('clearMarkers')">清空标绘</a-button>
       </div>
     </header>
 
@@ -103,72 +101,64 @@ watch(
         <Bubble
           :placement="item.role === 'user' ? 'end' : 'start'"
           :variant="item.role === 'user' ? 'filled' : 'borderless'"
-          shape="corner"
-          max-width="100%"
           :loading="item.role === 'ai' && isLoading && idx === messages.length - 1 && !item.text && !extractThinkingText(item.agentSteps)"
+          :content="item.text || (isLoading && idx === messages.length - 1 ? '思考与执行中…' : '')"
+          :content-render="item.role === 'ai' ? renderMarkdownVNode : undefined"
         >
           <template v-if="item.role === 'ai'" #header>
-            <!-- 1. 原生 Thinking 折叠思考过程（Element-Plus-X） -->
-            <Thinking
-              v-if="extractThinkingText(item.agentSteps)"
-              :content="extractThinkingText(item.agentSteps)"
-              :status="thinkingStatus(item, idx)"
-              :model-value="isLoading && idx === messages.length - 1"
-              max-width="100%"
-              background-color="#1e1e26"
-              color="#c7d2fe"
-              class="thinking-card"
-            />
+            <div class="ai-header-stack">
+              <!-- 1. Ant Design X Vue 原生 Think 折叠思考卡片 -->
+              <Think
+                v-if="extractThinkingText(item.agentSteps)"
+                :title="isThinkingNow(item, idx) ? '深度思考中…' : '已深度思考'"
+                :loading="isThinkingNow(item, idx)"
+                :default-expanded="isLoading && idx === messages.length - 1"
+                class="think-card"
+              >
+                <div class="think-text">{{ extractThinkingText(item.agentSteps) }}</div>
+              </Think>
 
-            <!-- 2. 工具调用执行轨迹折叠栏 -->
-            <details
-              v-if="extractToolEvents(item.agentSteps).length > 0"
-              class="tool-trace"
-              :open="isLoading && idx === messages.length - 1"
-            >
-              <summary>
-                🔧 工具执行轨迹 ·
-                {{ item.agentSteps?.filter((s) => s.type === 'tool_result').length ?? 0 }} 次调用
-              </summary>
-              <div class="trace-list">
-                <div
-                  v-for="(ev, sIdx) in extractToolEvents(item.agentSteps)"
-                  :key="sIdx"
-                  class="trace-item"
-                  :class="ev.type"
-                >
-                  <span v-if="ev.type === 'tool_call'">▶ {{ ev.tool }}({{ ev.args }})</span>
-                  <span v-else-if="ev.type === 'tool_result'">
-                    ✅ {{ ev.tool }}（{{ ev.durationMs }}ms）{{ ev.result }}
-                  </span>
-                  <span v-else-if="ev.type === 'error'">❌ {{ ev.result }}</span>
+              <!-- 2. 工具执行轨迹折叠栏 -->
+              <details
+                v-if="extractToolEvents(item.agentSteps).length > 0"
+                class="tool-trace"
+                :open="isLoading && idx === messages.length - 1"
+              >
+                <summary>
+                  🔧 工具执行轨迹 ·
+                  {{ item.agentSteps?.filter((s) => s.type === 'tool_result').length ?? 0 }} 次调用
+                </summary>
+                <div class="trace-list">
+                  <div
+                    v-for="(ev, sIdx) in extractToolEvents(item.agentSteps)"
+                    :key="sIdx"
+                    class="trace-item"
+                    :class="ev.type"
+                  >
+                    <span v-if="ev.type === 'tool_call'">▶ {{ ev.tool }}({{ ev.args }})</span>
+                    <span v-else-if="ev.type === 'tool_result'">
+                      ✅ {{ ev.tool }}（{{ ev.durationMs }}ms）{{ ev.result }}
+                    </span>
+                    <span v-else-if="ev.type === 'error'">❌ {{ ev.result }}</span>
+                  </div>
                 </div>
-              </div>
-              <pre v-if="item.rawActions && item.rawActions.length > 0" class="raw-json">{{
-                JSON.stringify(item.rawActions, null, 2)
-              }}</pre>
-            </details>
-          </template>
-
-          <template #content>
-            <div v-if="item.role === 'user'" class="user-text">{{ item.text }}</div>
-            <div
-              v-else
-              class="md-body"
-              v-html="renderMarkdown(item.text || (isLoading && idx === messages.length - 1 ? '思考与执行中…' : ''))"
-            />
+                <pre v-if="item.rawActions && item.rawActions.length > 0" class="raw-json">{{
+                  JSON.stringify(item.rawActions, null, 2)
+                }}</pre>
+              </details>
+            </div>
           </template>
 
           <template v-if="item.role === 'ai' && item.seq != null" #footer>
-            <el-button
+            <a-button
               size="small"
-              link
-              type="info"
+              type="link"
+              class="rollback-btn"
               :disabled="isLoading"
               @click="emit('rollback', item.seq)"
             >
               ↺ 撤回到此步 (seq {{ item.seq }})
-            </el-button>
+            </a-button>
           </template>
         </Bubble>
       </div>
@@ -176,27 +166,24 @@ watch(
 
     <div class="composer-area">
       <div class="quick-chips">
-        <el-tag
+        <a-tag
           v-for="(q, idx) in QUICK_PROMPTS"
           :key="idx"
-          size="small"
-          effect="plain"
-          type="info"
           class="quick-tag"
           @click="handleQuickSend(q.text)"
         >
           {{ q.label }}
-        </el-tag>
+        </a-tag>
       </div>
 
-      <XSender
-        ref="senderRef"
-        variant="updown"
-        submit-type="enter"
+      <Sender
+        :value="inputValue"
         :loading="isLoading"
-        :disabled="isLoading"
-        placeholder="给 GeoAI 发指令（Enter 发送，Shift+Enter 换行），例如：换暗黑底图并飞往故宫…"
-        @submit="handleSenderSubmit"
+        submit-type="enter"
+        placeholder="给 GeoAI 发指令（Enter 发送，Shift+Enter 换行，生成中可点右侧按钮停止）…"
+        @change="(val: string) => (inputValue = val)"
+        @submit="handleSubmit"
+        @cancel="emit('cancel')"
       />
     </div>
   </div>
@@ -233,7 +220,7 @@ watch(
 
 .pane-actions {
   display: flex;
-  gap: 2px;
+  gap: 4px;
 }
 
 .messages-scroll {
@@ -249,12 +236,23 @@ watch(
   width: 100%;
 }
 
-.thinking-card {
-  margin-bottom: 8px;
+.ai-header-stack {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.think-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #c7d2fe;
 }
 
 .tool-trace {
-  margin-bottom: 8px;
   padding: 6px 10px;
   border-radius: 8px;
   background: #1b1b20;
@@ -303,45 +301,45 @@ watch(
   max-height: 180px;
 }
 
-.user-text {
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-size: 13.5px;
-  line-height: 1.55;
+.rollback-btn {
+  padding: 0;
+  height: auto;
+  font-size: 11.5px;
+  color: #a1a1aa;
 }
 
-/* Markdown 渲染精致排版 */
-.md-body {
+/* Markdown 渲染排版 */
+:deep(.md-body) {
   font-size: 13.5px;
   line-height: 1.65;
   color: #e4e4e7;
   word-break: break-word;
 }
 
-.md-body :deep(p) {
+:deep(.md-body p) {
   margin: 0 0 8px;
 }
 
-.md-body :deep(p:last-child) {
+:deep(.md-body p:last-child) {
   margin-bottom: 0;
 }
 
-.md-body :deep(h1),
-.md-body :deep(h2),
-.md-body :deep(h3) {
+:deep(.md-body h1),
+:deep(.md-body h2),
+:deep(.md-body h3) {
   margin: 10px 0 6px;
   font-size: 14px;
   font-weight: 600;
   color: #fafafa;
 }
 
-.md-body :deep(ul),
-.md-body :deep(ol) {
+:deep(.md-body ul),
+:deep(.md-body ol) {
   margin: 4px 0 8px;
   padding-left: 18px;
 }
 
-.md-body :deep(code) {
+:deep(.md-body code) {
   padding: 1px 5px;
   border-radius: 4px;
   background: #27272a;
@@ -350,7 +348,7 @@ watch(
   font-family: Consolas, 'JetBrains Mono', monospace;
 }
 
-.md-body :deep(pre) {
+:deep(.md-body pre) {
   margin: 8px 0;
   padding: 10px 12px;
   border-radius: 8px;
@@ -359,7 +357,7 @@ watch(
   overflow-x: auto;
 }
 
-.md-body :deep(pre code) {
+:deep(.md-body pre code) {
   padding: 0;
   background: transparent;
   color: #cbd5e1;
@@ -381,10 +379,12 @@ watch(
 
 .quick-tag {
   cursor: pointer;
-  transition: opacity 0.15s;
+  margin: 0;
+  user-select: none;
 }
 
 .quick-tag:hover {
-  opacity: 0.85;
+  border-color: #1677ff;
+  color: #93c5fd;
 }
 </style>

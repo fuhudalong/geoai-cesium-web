@@ -35,7 +35,7 @@ const errorMsg = ref<string | null>(null)
 const probeResults = ref<Record<string, ModelProbeResult>>({})
 const probingId = ref<string | null>(null)
 const editing = ref<ModelEndpointUpsertRequest | null>(null)
-const dialogVisible = ref(false)
+const modalOpen = ref(false)
 const isNew = ref(false)
 const saving = ref(false)
 
@@ -66,7 +66,7 @@ function openCreate() {
     priority: 50,
   }
   errorMsg.value = null
-  dialogVisible.value = true
+  modalOpen.value = true
 }
 
 function openEdit(m: ModelEndpointView) {
@@ -88,7 +88,7 @@ function openEdit(m: ModelEndpointView) {
     priority: m.priority,
   }
   errorMsg.value = null
-  dialogVisible.value = true
+  modalOpen.value = true
 }
 
 async function handleSave() {
@@ -107,7 +107,7 @@ async function handleSave() {
     const updated = await upsertModel(editing.value)
     emit('update:models', updated)
     emit('healthRefresh')
-    dialogVisible.value = false
+    modalOpen.value = false
     editing.value = null
     errorMsg.value = null
   } catch (err) {
@@ -161,53 +161,59 @@ async function handleDelete(m: ModelEndpointView) {
     <header class="pane-header">
       <h2 class="pane-title">模型路由与测速</h2>
       <div class="pane-actions">
-        <el-button size="small" type="primary" @click="openCreate">+ 新增</el-button>
-        <el-button size="small" text @click="emit('back')">返回对话</el-button>
+        <a-button size="small" type="primary" @click="openCreate">+ 新增</a-button>
+        <a-button size="small" type="text" @click="emit('back')">返回对话</a-button>
       </div>
     </header>
 
     <div class="models-scroll">
-      <el-alert v-if="errorMsg && !dialogVisible" :title="errorMsg" type="error" show-icon :closable="false" class="mb-10" />
+      <a-alert
+        v-if="errorMsg && !modalOpen"
+        :message="errorMsg"
+        type="error"
+        show-icon
+        class="mb-10"
+      />
 
       <div v-for="group in grouped" :key="group.role" class="role-group">
         <div class="role-label">{{ group.label }}</div>
         <div v-if="group.items.length === 0" class="empty-hint">暂无端点</div>
-        <el-card
+        <a-card
           v-for="m in group.items"
           :key="m.id"
-          shadow="never"
+          size="small"
           class="model-card"
           :class="{ 'is-default': m.isDefault }"
         >
           <div class="model-top">
             <span class="model-title">{{ m.displayName }}</span>
-            <el-tag v-if="m.isDefault" size="small" type="primary">默认</el-tag>
+            <a-tag v-if="m.isDefault" color="blue">默认</a-tag>
           </div>
           <div class="model-code"><code>{{ m.modelName }}</code></div>
           <div class="tag-row">
-            <el-tag size="small" :type="m.apiKeyConfigured ? 'success' : 'warning'">
+            <a-tag :color="m.apiKeyConfigured ? 'green' : 'orange'">
               {{ m.apiKeyConfigured ? (m.apiKeyMasked ? `就绪 ${m.apiKeyMasked}` : '就绪') : '未配 Key' }}
-            </el-tag>
-            <el-tag v-if="m.supportsThinking" size="small" type="info">思考</el-tag>
-            <el-tag v-if="m.supportsVision" size="small" type="info">视觉</el-tag>
+            </a-tag>
+            <a-tag v-if="m.supportsThinking">思考</a-tag>
+            <a-tag v-if="m.supportsVision">视觉</a-tag>
           </div>
           <div class="card-btns">
-            <el-button size="small" :disabled="m.isDefault" @click="handleSetDefault(m.id)">
+            <a-button size="small" :disabled="m.isDefault" @click="handleSetDefault(m.id)">
               {{ m.isDefault ? '当前默认' : '设为默认' }}
-            </el-button>
-            <el-button
+            </a-button>
+            <a-button
               size="small"
               type="primary"
-              plain
+              ghost
               :loading="probingId === m.id"
               @click="handleProbe(m.id)"
             >
               测速
-            </el-button>
-            <el-button size="small" text @click="openEdit(m)">编辑</el-button>
-            <el-button v-if="!m.isDefault" size="small" text type="danger" @click="handleDelete(m)">
+            </a-button>
+            <a-button size="small" type="text" @click="openEdit(m)">编辑</a-button>
+            <a-button v-if="!m.isDefault" size="small" type="text" danger @click="handleDelete(m)">
               删除
-            </el-button>
+            </a-button>
           </div>
           <div
             v-if="probeResults[m.id]"
@@ -220,59 +226,59 @@ async function handleDelete(m: ModelEndpointView) {
                 : `❌ ${probeResults[m.id].message}`
             }}
           </div>
-        </el-card>
+        </a-card>
       </div>
     </div>
 
-    <!-- 新增/编辑模型端点居中弹窗（彻底避免被左侧滚动容器挤压或遮挡） -->
-    <el-dialog
-      v-model="dialogVisible"
+    <a-modal
+      v-model:open="modalOpen"
       :title="isNew ? '新增模型端点' : `编辑模型端点：${editing?.id ?? ''}`"
+      :confirm-loading="saving"
+      ok-text="保存"
+      cancel-text="取消"
       width="480px"
-      append-to-body
-      destroy-on-close
+      @ok="handleSave"
     >
-      <el-alert v-if="errorMsg" :title="errorMsg" type="error" show-icon :closable="false" class="mb-10" />
-      <el-form v-if="editing" label-position="top" size="small" @submit.prevent="handleSave">
-        <el-form-item label="唯一 ID" required>
-          <el-input v-model="editing.id" :disabled="!isNew" placeholder="如 sf-qwen38-27b" />
-        </el-form-item>
+      <a-alert v-if="errorMsg" :message="errorMsg" type="error" show-icon class="mb-10" />
+      <a-form v-if="editing" layout="vertical" size="small">
+        <a-form-item label="唯一 ID" required>
+          <a-input v-model:value="editing.id" :disabled="!isNew" placeholder="如 sf-qwen38-27b" />
+        </a-form-item>
         <div class="two-col">
-          <el-form-item label="角色" required>
-            <el-select v-model="editing.role" style="width: 100%">
-              <el-option v-for="r in ROLE_ORDER" :key="r" :label="r" :value="r" />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="供应商" required>
-            <el-input v-model="editing.provider" placeholder="siliconflow / ollama" />
-          </el-form-item>
+          <a-form-item label="角色" required>
+            <a-select v-model:value="editing.role" style="width: 100%">
+              <a-select-option v-for="r in ROLE_ORDER" :key="r" :value="r">{{ r }}</a-select-option>
+            </a-select>
+          </a-form-item>
+          <a-form-item label="供应商" required>
+            <a-input v-model:value="editing.provider" placeholder="siliconflow / ollama" />
+          </a-form-item>
         </div>
-        <el-form-item label="显示名称" required>
-          <el-input v-model="editing.displayName" placeholder="如 SiliconFlow · Qwen3.8-27B" />
-        </el-form-item>
-        <el-form-item label="模型名（modelName）" required>
-          <el-input v-model="editing.modelName" placeholder="Qwen/Qwen3.8-27B 或 deepseek-ai/DeepSeek-V4.1-Flash" />
-        </el-form-item>
-        <el-form-item label="Base URL" required>
-          <el-input v-model="editing.baseUrl" placeholder="https://api.siliconflow.cn" />
-        </el-form-item>
-        <el-form-item label="Completions 路径">
-          <el-input v-model="editing.completionsPath" placeholder="/v1/chat/completions" />
-        </el-form-item>
-        <el-form-item :label="isNew ? 'API Key（AES-256-GCM 加密入库）' : '新 API Key（留空保持原密钥）'">
-          <el-input v-model="editing.apiKey" type="password" show-password autocomplete="off" />
-        </el-form-item>
+        <a-form-item label="显示名称" required>
+          <a-input v-model:value="editing.displayName" placeholder="如 SiliconFlow · Qwen3.8-27B" />
+        </a-form-item>
+        <a-form-item label="模型名（modelName）" required>
+          <a-input
+            v-model:value="editing.modelName"
+            placeholder="Qwen/Qwen3.8-27B 或 deepseek-ai/DeepSeek-V4.1-Flash"
+          />
+        </a-form-item>
+        <a-form-item label="Base URL" required>
+          <a-input v-model:value="editing.baseUrl" placeholder="https://api.siliconflow.cn" />
+        </a-form-item>
+        <a-form-item label="Completions 路径">
+          <a-input v-model:value="editing.completionsPath" placeholder="/v1/chat/completions" />
+        </a-form-item>
+        <a-form-item :label="isNew ? 'API Key（AES-256-GCM 加密入库）' : '新 API Key（留空保持原密钥）'">
+          <a-input-password v-model:value="editing.apiKey" autocomplete="off" />
+        </a-form-item>
         <div class="switch-row">
-          <el-checkbox v-model="editing.supportsThinking">思考</el-checkbox>
-          <el-checkbox v-model="editing.supportsVision">视觉</el-checkbox>
-          <el-checkbox v-model="editing.isDefault">设为默认</el-checkbox>
+          <a-checkbox v-model:checked="editing.supportsThinking">思考</a-checkbox>
+          <a-checkbox v-model:checked="editing.supportsVision">视觉</a-checkbox>
+          <a-checkbox v-model:checked="editing.isDefault">设为默认</a-checkbox>
         </div>
-      </el-form>
-      <template #footer>
-        <el-button size="small" @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" size="small" :loading="saving" @click="handleSave">保存</el-button>
-      </template>
-    </el-dialog>
+      </a-form>
+    </a-modal>
   </div>
 </template>
 
@@ -316,11 +322,7 @@ async function handleDelete(m: ModelEndpointView) {
 }
 
 .mb-10 {
-  margin-bottom: 8px;
-}
-
-.edit-card {
-  border-color: #3b82f6;
+  margin-bottom: 10px;
 }
 
 .two-col {
@@ -331,11 +333,9 @@ async function handleDelete(m: ModelEndpointView) {
 
 .switch-row {
   display: flex;
-  gap: 12px;
-  margin-bottom: 10px;
+  gap: 14px;
 }
 
-.form-btns,
 .card-btns {
   display: flex;
   flex-wrap: wrap;
@@ -353,6 +353,10 @@ async function handleDelete(m: ModelEndpointView) {
   flex-shrink: 0;
 }
 
+.model-card.is-default {
+  border-color: #1677ff;
+}
+
 .role-label {
   font-size: 11.5px;
   font-weight: 600;
@@ -362,10 +366,6 @@ async function handleDelete(m: ModelEndpointView) {
 .empty-hint {
   font-size: 12px;
   color: #71717a;
-}
-
-.model-card.is-default {
-  border-color: #3b82f6;
 }
 
 .model-top {
@@ -390,7 +390,7 @@ async function handleDelete(m: ModelEndpointView) {
 .tag-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
   margin-bottom: 10px;
 }
 

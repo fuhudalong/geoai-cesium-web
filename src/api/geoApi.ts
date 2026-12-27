@@ -31,6 +31,7 @@ export async function streamGeoAgent(
   sessionId: string,
   message: string,
   onEvent: (event: AgentEvent) => void,
+  signal?: AbortSignal,
 ): Promise<void> {
   const response = await fetch('/api/geo/agent/stream', {
     method: 'POST',
@@ -39,6 +40,7 @@ export async function streamGeoAgent(
       Accept: 'text/event-stream',
     },
     body: JSON.stringify({ sessionId, message }),
+    signal,
   })
 
   if (!response.ok || !response.body) {
