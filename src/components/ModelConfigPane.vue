@@ -35,6 +35,7 @@ const errorMsg = ref<string | null>(null)
 const probeResults = ref<Record<string, ModelProbeResult>>({})
 const probingId = ref<string | null>(null)
 const editing = ref<ModelEndpointUpsertRequest | null>(null)
+const dialogVisible = ref(false)
 const isNew = ref(false)
 const saving = ref(false)
 
@@ -65,6 +66,7 @@ function openCreate() {
     priority: 50,
   }
   errorMsg.value = null
+  dialogVisible.value = true
 }
 
 function openEdit(m: ModelEndpointView) {
@@ -86,15 +88,26 @@ function openEdit(m: ModelEndpointView) {
     priority: m.priority,
   }
   errorMsg.value = null
+  dialogVisible.value = true
 }
 
 async function handleSave() {
   if (!editing.value) return
+  if (
+    !editing.value.id.trim() ||
+    !editing.value.displayName.trim() ||
+    !editing.value.modelName.trim() ||
+    !editing.value.baseUrl.trim()
+  ) {
+    errorMsg.value = '请填写必填项：唯一 ID、显示名称、模型名与 Base URL'
+    return
+  }
   saving.value = true
   try {
     const updated = await upsertModel(editing.value)
     emit('update:models', updated)
     emit('healthRefresh')
+    dialogVisible.value = false
     editing.value = null
     errorMsg.value = null
   } catch (err) {
@@ -154,52 +167,7 @@ async function handleDelete(m: ModelEndpointView) {
     </header>
 
     <div class="models-scroll">
-      <el-alert v-if="errorMsg" :title="errorMsg" type="error" show-icon :closable="false" class="mb-10" />
-
-      <el-card v-if="editing" shadow="never" class="edit-card">
-        <template #header>
-          <span>{{ isNew ? '新增模型端点' : `编辑：${editing.id}` }}</span>
-        </template>
-        <el-form label-position="top" size="small" @submit.prevent="handleSave">
-          <el-form-item label="唯一 ID">
-            <el-input v-model="editing.id" :disabled="!isNew" placeholder="如 sf-qwen38-27b" />
-          </el-form-item>
-          <div class="two-col">
-            <el-form-item label="角色">
-              <el-select v-model="editing.role" style="width: 100%">
-                <el-option v-for="r in ROLE_ORDER" :key="r" :label="r" :value="r" />
-              </el-select>
-            </el-form-item>
-            <el-form-item label="供应商">
-              <el-input v-model="editing.provider" placeholder="siliconflow / ollama" />
-            </el-form-item>
-          </div>
-          <el-form-item label="显示名称">
-            <el-input v-model="editing.displayName" placeholder="如 SiliconFlow · Qwen3.8-27B" />
-          </el-form-item>
-          <el-form-item label="模型名（modelName）">
-            <el-input v-model="editing.modelName" placeholder="Qwen/Qwen3.8-27B 或 deepseek-ai/DeepSeek-V4.1-Flash" />
-          </el-form-item>
-          <el-form-item label="Base URL">
-            <el-input v-model="editing.baseUrl" placeholder="https://api.siliconflow.cn" />
-          </el-form-item>
-          <el-form-item label="Completions 路径">
-            <el-input v-model="editing.completionsPath" placeholder="/v1/chat/completions" />
-          </el-form-item>
-          <el-form-item :label="isNew ? 'API Key（AES-256-GCM 加密入库）' : '新 API Key（留空保持原密钥）'">
-            <el-input v-model="editing.apiKey" type="password" show-password autocomplete="off" />
-          </el-form-item>
-          <div class="switch-row">
-            <el-checkbox v-model="editing.supportsThinking">思考</el-checkbox>
-            <el-checkbox v-model="editing.supportsVision">视觉</el-checkbox>
-            <el-checkbox v-model="editing.isDefault">设为默认</el-checkbox>
-          </div>
-          <div class="form-btns">
-            <el-button type="primary" size="small" :loading="saving" @click="handleSave">保存</el-button>
-            <el-button size="small" @click="editing = null">取消</el-button>
-          </div>
-        </el-form>
-      </el-card>
+      <el-alert v-if="errorMsg && !dialogVisible" :title="errorMsg" type="error" show-icon :closable="false" class="mb-10" />
 
       <div v-for="group in grouped" :key="group.role" class="role-group">
         <div class="role-label">{{ group.label }}</div>
@@ -255,6 +223,56 @@ async function handleDelete(m: ModelEndpointView) {
         </el-card>
       </div>
     </div>
+
+    <!-- 新增/编辑模型端点居中弹窗（彻底避免被左侧滚动容器挤压或遮挡） -->
+    <el-dialog
+      v-model="dialogVisible"
+      :title="isNew ? '新增模型端点' : `编辑模型端点：${editing?.id ?? ''}`"
+      width="480px"
+      append-to-body
+      destroy-on-close
+    >
+      <el-alert v-if="errorMsg" :title="errorMsg" type="error" show-icon :closable="false" class="mb-10" />
+      <el-form v-if="editing" label-position="top" size="small" @submit.prevent="handleSave">
+        <el-form-item label="唯一 ID" required>
+          <el-input v-model="editing.id" :disabled="!isNew" placeholder="如 sf-qwen38-27b" />
+        </el-form-item>
+        <div class="two-col">
+          <el-form-item label="角色" required>
+            <el-select v-model="editing.role" style="width: 100%">
+              <el-option v-for="r in ROLE_ORDER" :key="r" :label="r" :value="r" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="供应商" required>
+            <el-input v-model="editing.provider" placeholder="siliconflow / ollama" />
+          </el-form-item>
+        </div>
+        <el-form-item label="显示名称" required>
+          <el-input v-model="editing.displayName" placeholder="如 SiliconFlow · Qwen3.8-27B" />
+        </el-form-item>
+        <el-form-item label="模型名（modelName）" required>
+          <el-input v-model="editing.modelName" placeholder="Qwen/Qwen3.8-27B 或 deepseek-ai/DeepSeek-V4.1-Flash" />
+        </el-form-item>
+        <el-form-item label="Base URL" required>
+          <el-input v-model="editing.baseUrl" placeholder="https://api.siliconflow.cn" />
+        </el-form-item>
+        <el-form-item label="Completions 路径">
+          <el-input v-model="editing.completionsPath" placeholder="/v1/chat/completions" />
+        </el-form-item>
+        <el-form-item :label="isNew ? 'API Key（AES-256-GCM 加密入库）' : '新 API Key（留空保持原密钥）'">
+          <el-input v-model="editing.apiKey" type="password" show-password autocomplete="off" />
+        </el-form-item>
+        <div class="switch-row">
+          <el-checkbox v-model="editing.supportsThinking">思考</el-checkbox>
+          <el-checkbox v-model="editing.supportsVision">视觉</el-checkbox>
+          <el-checkbox v-model="editing.isDefault">设为默认</el-checkbox>
+        </div>
+      </el-form>
+      <template #footer>
+        <el-button size="small" @click="dialogVisible = false">取消</el-button>
+        <el-button type="primary" size="small" :loading="saving" @click="handleSave">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -328,6 +346,11 @@ async function handleDelete(m: ModelEndpointView) {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  flex-shrink: 0;
+}
+
+.model-card {
+  flex-shrink: 0;
 }
 
 .role-label {
