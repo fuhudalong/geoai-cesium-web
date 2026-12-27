@@ -1,5 +1,12 @@
 import { createApp } from 'vue'
+import ElementPlus from 'element-plus'
+import 'element-plus/dist/index.css'
+import 'element-plus/theme-chalk/dark/css-vars.css'
 import App from './App.vue'
 
-// 整个前端应用的起点：创建 Vue 应用，并挂载到 index.html 的 #app 上
-createApp(App).mount('#app')
+// 启用 Element Plus / Element-Plus-X 原生暗黑主题，与右侧三维地球视觉统一
+document.documentElement.classList.add('dark')
+
+const app = createApp(App)
+app.use(ElementPlus)
+app.mount('#app')

@@ -10,10 +10,17 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@element-plus/icons-vue": "^2.3.2",
     "cesium": "^1.124.0",
-    "vue": "^3.5.13"
+    "dompurify": "^3.5.2",
+    "element-plus": "^2.14.10",
+    "markdown-it": "^15.2.1",
+    "vue": "^3.5.13",
+    "vue-element-plus-x": "^2.0.3"
   },
   "devDependencies": {
+    "@types/dompurify": "^3.2.0",
+    "@types/markdown-it": "^14.2.0",
     "@vitejs/plugin-vue": "^5.2.1",
     "typescript": "^5.7.2",
     "vite": "^6.0.5",
