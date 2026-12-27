@@ -367,7 +367,6 @@ function handleReset() {
           <div class="new-btn-wrap">
             <a-button
               type="primary"
-              ghost
               block
               :disabled="isLoading"
               @click="handleCreateSession"
@@ -401,7 +400,6 @@ function handleReset() {
             <a-button
               size="small"
               :type="centerView === 'models' ? 'primary' : 'default'"
-              ghost
               block
               @click="toggleModelsView"
             >
