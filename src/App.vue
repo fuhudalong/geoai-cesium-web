@@ -10,12 +10,15 @@ import {
   fetchSessions,
   rollbackSession,
   streamGeoAgent,
+  submitClientToolResult,
 } from './api/geoApi'
 import {
+  captureMapScreenshot,
   clearMarkers,
   createMapViewer,
   destroyMapViewer,
   executeMapActions,
+  getLiveCameraInfo,
   resetScene,
   resetView,
 } from './map/cesiumViewer'
@@ -276,16 +279,17 @@ async function handleSend(text: string) {
       currentSessionId.value,
       text,
       (ev) => {
+        const evAgent = ev.agent ?? 'main'
         if (ev.type === 'thinking_delta') {
           const chunk = ev.result ?? ''
           if (!chunk) return
           const existing = [...reactiveMsg.agentSteps!]
             .reverse()
-            .find((s) => s.type === 'thinking' && s.step === ev.step)
+            .find((s) => s.type === 'thinking' && s.step === ev.step && (s.agent ?? 'main') === evAgent)
           if (existing) {
             existing.result = (existing.result ?? '') + chunk
           } else {
-            reactiveMsg.agentSteps!.push({ ...ev, type: 'thinking', result: chunk })
+            reactiveMsg.agentSteps!.push({ ...ev, type: 'thinking', result: chunk, agent: evAgent })
           }
           return
         }
@@ -293,21 +297,29 @@ async function handleSend(text: string) {
         if (ev.type === 'thinking') {
           const existing = [...reactiveMsg.agentSteps!]
             .reverse()
-            .find((s) => s.type === 'thinking' && s.step === ev.step)
+            .find((s) => s.type === 'thinking' && s.step === ev.step && (s.agent ?? 'main') === evAgent)
           if (existing) {
             existing.result = ev.result ?? existing.result
             existing.durationMs = ev.durationMs
           } else {
-            reactiveMsg.agentSteps!.push(ev)
+            reactiveMsg.agentSteps!.push({ ...ev, agent: evAgent })
           }
-          if (ev.tool === 'pre_tool') {
+          if (ev.tool === 'pre_tool' && evAgent === 'main') {
             reactiveMsg.text = ''
           }
           return
         }
 
         if (ev.type === 'text_delta') {
+          // 子智能体的内部收尾文本不直接覆盖主气泡正文（它的验收结论会作为父工具 tool_result 返回）
+          if (evAgent !== 'main') return
           reactiveMsg.text += ev.reply ?? ''
+          return
+        }
+
+        // 初代客户端双向工具请求：执行本地 Cesium 操作并立即 POST 回传唤醒后端挂起线程
+        if (ev.type === 'client_tool_request') {
+          void handleClientToolRequest(currentSessionId.value, ev.tool, ev.args)
           return
         }
 
@@ -343,6 +355,36 @@ async function handleSend(text: string) {
     }
     isLoading.value = false
   }
+}
+
+async function handleClientToolRequest(
+  sessionId: string,
+  toolName: string | null,
+  argsJson: string | null,
+) {
+  if (!argsJson || !toolName) return
+  let envelope: { runId?: string; callId?: string; params?: Record<string, unknown> }
+  try {
+    envelope = JSON.parse(argsJson)
+  } catch (err) {
+    console.warn('[GeoAI] 无法解析 client_tool_request 参数:', argsJson, err)
+    return
+  }
+  const runId = envelope.runId
+  const callId = envelope.callId
+  if (!runId || !callId) return
+
+  let payload: Record<string, unknown>
+  if (!viewer || viewer.isDestroyed()) {
+    payload = { ok: false, error: 'Cesium 地球尚未就绪' }
+  } else if (toolName === 'inspectLiveCamera') {
+    payload = getLiveCameraInfo(viewer)
+  } else if (toolName === 'inspectMapScreenshot') {
+    payload = captureMapScreenshot(viewer)
+  } else {
+    payload = { ok: false, error: `前端未实现的客户端工具: ${toolName}` }
+  }
+  await submitClientToolResult(sessionId, runId, callId, JSON.stringify(payload))
 }
 
 function handleClear() {

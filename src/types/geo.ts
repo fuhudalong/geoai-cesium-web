@@ -35,6 +35,7 @@ export type AgentEventType =
   | 'text_delta'
   | 'tool_call'
   | 'tool_result'
+  | 'client_tool_request'
   | 'final'
   | 'error'
 
@@ -49,6 +50,8 @@ export interface AgentEvent {
   durationMs: number | null
   reply: string | null
   actions: MapAction[] | null
+  /** 发射该事件的智能体角色名（main 或子智能体名如 vision-inspector） */
+  agent?: string | null
 }
 
 export interface SessionView {

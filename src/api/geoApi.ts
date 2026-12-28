@@ -86,6 +86,26 @@ export async function streamGeoAgent(
 }
 
 /**
+ * 2b. 客户端双向工具回传接口：浏览器执行完 Cesium 相机读取或截图后，POST 结果唤醒后端挂起线程
+ */
+export async function submitClientToolResult(
+  sessionId: string,
+  runId: string,
+  callId: string,
+  result: string,
+): Promise<void> {
+  const response = await fetch('/api/geo/agent/tool-result', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId, runId, callId, result }),
+  })
+  if (!response.ok) {
+    const errText = await response.text().catch(() => '')
+    console.warn(`[GeoAI] 客户端工具回传失败 (${response.status}):`, errText)
+  }
+}
+
+/**
  * 3. 模型路由配置与测速接口（对应后端 com.learning.ai.llm.LlmController）
  */
 export async function fetchModels(): Promise<ModelEndpointView[]> {

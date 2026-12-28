@@ -34,6 +34,37 @@ const md = new MarkdownIt({
 
 const inputValue = ref('')
 const scrollContainerRef = ref<HTMLElement | null>(null)
+// 智能滚动：仅当用户本来就停在底部附近时，流式输出才自动跟随滚到底部
+const stickToBottom = ref(true)
+const copiedKey = ref<string | null>(null)
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
+
+function handleMessagesScroll() {
+  const el = scrollContainerRef.value
+  if (!el) return
+  stickToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+}
+
+function scrollToBottom() {
+  const el = scrollContainerRef.value
+  if (!el) return
+  el.scrollTop = el.scrollHeight
+  stickToBottom.value = true
+}
+
+async function copyText(text: string, key: string) {
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    copiedKey.value = key
+    if (copiedTimer) clearTimeout(copiedTimer)
+    copiedTimer = setTimeout(() => {
+      if (copiedKey.value === key) copiedKey.value = null
+    }, 1500)
+  } catch (err) {
+    console.warn('[GeoAI] 复制失败:', err)
+  }
+}
 
 function renderMarkdownVNode(content: string) {
   const html = DOMPurify.sanitize(md.render(content || ''))
@@ -43,12 +74,14 @@ function renderMarkdownVNode(content: string) {
 type TimelineNode =
   | {
       kind: 'thinking'
+      agent: string
       step: number | null
       text: string
       durationMs: number | null
     }
   | {
       kind: 'tool'
+      agent: string
       step: number | null
       tool: string
       args: string | null
@@ -58,22 +91,25 @@ type TimelineNode =
     }
   | {
       kind: 'error'
+      agent: string
       step: number | null
       message: string
     }
 
 /**
  * 将后端按真实时间顺序推送的 agentSteps（thinking / tool_call / tool_result / error）
- * 归并为一条交错时间线，保留“思考 -> 调工具 -> 看结果 -> 继续思考”的因果顺序。
+ * 归并为一条交错时间线，保留“思考 -> 调工具 -> 看结果 -> 继续思考”的因果顺序，并区分主/子智能体。
  */
 function buildTimeline(steps?: AgentEvent[]): TimelineNode[] {
   if (!steps?.length) return []
   const nodes: TimelineNode[] = []
 
   for (const ev of steps) {
+    const agent = ev.agent ?? 'main'
     if (ev.type === 'thinking' && ev.result) {
       nodes.push({
         kind: 'thinking',
+        agent,
         step: ev.step,
         text: ev.result,
         durationMs: ev.durationMs,
@@ -81,6 +117,7 @@ function buildTimeline(steps?: AgentEvent[]): TimelineNode[] {
     } else if (ev.type === 'tool_call') {
       nodes.push({
         kind: 'tool',
+        agent,
         step: ev.step,
         tool: ev.tool ?? 'tool',
         args: ev.args,
@@ -90,11 +127,11 @@ function buildTimeline(steps?: AgentEvent[]): TimelineNode[] {
       })
     } else if (ev.type === 'tool_result') {
       const toolName = ev.tool ?? 'tool'
-      // 优先配对同工具最近一条处于 running 状态的调用记录
+      // 优先配对同智能体、同工具最近一条处于 running 状态的调用记录
       let matched: Extract<TimelineNode, { kind: 'tool' }> | undefined
       for (let i = nodes.length - 1; i >= 0; i--) {
         const node = nodes[i]
-        if (node.kind === 'tool' && node.status === 'running' && node.tool === toolName) {
+        if (node.kind === 'tool' && node.status === 'running' && node.tool === toolName && node.agent === agent) {
           matched = node
           break
         }
@@ -106,6 +143,7 @@ function buildTimeline(steps?: AgentEvent[]): TimelineNode[] {
       } else {
         nodes.push({
           kind: 'tool',
+          agent,
           step: ev.step,
           tool: toolName,
           args: null,
@@ -117,6 +155,7 @@ function buildTimeline(steps?: AgentEvent[]): TimelineNode[] {
     } else if (ev.type === 'error') {
       nodes.push({
         kind: 'error',
+        agent,
         step: ev.step,
         message: ev.result ?? '执行异常',
       })
@@ -222,11 +261,13 @@ function handleSubmit(message: string) {
   const text = (message || inputValue.value).trim()
   if (!text || props.isLoading) return
   inputValue.value = ''
+  stickToBottom.value = true
   emit('send', text)
 }
 
 function handleQuickSend(text: string) {
   if (props.isLoading) return
+  stickToBottom.value = true
   emit('send', text)
 }
 
@@ -242,7 +283,7 @@ watch(
   },
   async () => {
     await nextTick()
-    if (scrollContainerRef.value) {
+    if (stickToBottom.value && scrollContainerRef.value) {
       scrollContainerRef.value.scrollTop = scrollContainerRef.value.scrollHeight
     }
     // 正在流式输出的思考小框如果处于展开状态，同步自动滚到底部
@@ -268,7 +309,7 @@ watch(
       </div>
     </header>
 
-    <div ref="scrollContainerRef" class="messages-scroll">
+    <div ref="scrollContainerRef" class="messages-scroll" @scroll="handleMessagesScroll">
       <div v-for="entry in renderedMessages" :key="entry.idx" class="bubble-row">
         <Bubble
           :placement="entry.item.role === 'user' ? 'end' : 'start'"
@@ -303,7 +344,11 @@ watch(
               <div v-show="!collapsedProcessKeys[entry.idx]" class="process-bars">
                 <template v-for="(node, nIdx) in entry.timeline" :key="`${entry.idx}-${nIdx}`">
                   <!-- 1. 思考白条 -->
-                  <div v-if="node.kind === 'thinking'" class="step-item">
+                  <div
+                    v-if="node.kind === 'thinking'"
+                    class="step-item"
+                    :class="{ 'subagent-step': node.agent !== 'main' }"
+                  >
                     <button
                       type="button"
                       class="step-bar thinking-bar"
@@ -314,6 +359,7 @@ watch(
                       @click="toggleThinkingExpand(`${entry.idx}-${nIdx}`)"
                     >
                       <span class="bar-dot thinking-dot"></span>
+                      <span v-if="node.agent !== 'main'" class="subagent-pill">{{ node.agent }}</span>
                       <span class="bar-label">
                         {{ nIdx === entry.activeThinkingIdx ? '正在思考' : '已思考' }}
                       </span>
@@ -335,25 +381,39 @@ watch(
                     >
                       <div class="thinking-detail-head">
                         <span>{{ node.step != null ? `Step ${node.step} · 思考详情` : '思考详情' }}</span>
-                        <span class="thinking-detail-meta">
-                          {{ node.text.length }} 字
-                          <template v-if="node.durationMs != null">
-                            · {{ formatToolDuration(node.durationMs) }}
-                          </template>
+                        <span class="thinking-detail-actions">
+                          <span class="thinking-detail-meta">
+                            {{ node.text.length }} 字
+                            <template v-if="node.durationMs != null">
+                              · {{ formatToolDuration(node.durationMs) }}
+                            </template>
+                          </span>
+                          <button
+                            type="button"
+                            class="copy-inline-btn"
+                            @click.stop="copyText(node.text, `think-${entry.idx}-${nIdx}`)"
+                          >
+                            {{ copiedKey === `think-${entry.idx}-${nIdx}` ? '已复制' : '复制' }}
+                          </button>
                         </span>
                       </div>
                       <div class="thinking-detail-body">{{ node.text }}</div>
                     </div>
                   </div>
 
-                  <!-- 2. 工具调用绿条 -->
-                  <div v-else-if="node.kind === 'tool'" class="step-item">
+                  <!-- 2. 工具调用绿条（子智能体委派工具高亮紫条，子智能体内部步骤缩进） -->
+                  <div
+                    v-else-if="node.kind === 'tool'"
+                    class="step-item"
+                    :class="{ 'subagent-step': node.agent !== 'main' }"
+                  >
                     <button
                       type="button"
                       class="step-bar tool-bar"
                       :class="{
                         running: node.status === 'running',
                         expanded: !!expandedToolKeys[`${entry.idx}-${nIdx}`],
+                        'subagent-parent-bar': node.tool === 'delegateToVisionInspector',
                       }"
                       @click="toggleToolExpand(`${entry.idx}-${nIdx}`)"
                     >
@@ -362,6 +422,7 @@ watch(
                         :class="{ open: !!expandedToolKeys[`${entry.idx}-${nIdx}`] }"
                       >▸</span>
                       <span class="bar-dot tool-dot">{{ node.status === 'done' ? '✓' : '…' }}</span>
+                      <span v-if="node.agent !== 'main'" class="subagent-pill">{{ node.agent }}</span>
                       <span class="bar-tool-status">
                         {{ node.status === 'done' ? '已完成' : '执行中' }}
                       </span>
@@ -405,22 +466,42 @@ watch(
             </div>
           </template>
 
-          <template v-if="entry.item.role === 'ai' && entry.item.seq != null" #footer>
-            <a-button
-              size="small"
-              type="link"
-              class="rollback-btn"
-              :disabled="isLoading"
-              @click="emit('rollback', entry.item.seq)"
-            >
-              ↺ 撤回到此步 (seq {{ entry.item.seq }})
-            </a-button>
+          <template v-if="entry.item.role === 'ai' && (entry.item.text || entry.item.seq != null)" #footer>
+            <div class="bubble-footer-actions">
+              <a-button
+                v-if="entry.item.text"
+                size="small"
+                type="link"
+                class="footer-action-btn"
+                @click="copyText(entry.item.text, `msg-${entry.idx}`)"
+              >
+                {{ copiedKey === `msg-${entry.idx}` ? '✓ 已复制' : '复制' }}
+              </a-button>
+              <a-button
+                v-if="entry.item.seq != null"
+                size="small"
+                type="link"
+                class="rollback-btn"
+                :disabled="isLoading"
+                @click="emit('rollback', entry.item.seq)"
+              >
+                ↺ 撤回到此步 (seq {{ entry.item.seq }})
+              </a-button>
+            </div>
           </template>
         </Bubble>
       </div>
     </div>
 
     <div class="composer-area">
+      <button
+        v-if="!stickToBottom"
+        type="button"
+        class="scroll-bottom-btn"
+        @click="scrollToBottom"
+      >
+        ↓ 回到底部
+      </button>
       <div class="quick-chips">
         <a-tag
           v-for="(q, idx) in QUICK_PROMPTS"
@@ -552,6 +633,48 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+/* 子智能体内部步骤：缩进 + 紫色竖线（对标 ba 紫色 subagent 视觉区分） */
+.subagent-step {
+  margin-left: 16px;
+  padding-left: 8px;
+  border-left: 2px solid rgba(167, 139, 250, 0.55);
+}
+
+.subagent-pill {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(139, 92, 246, 0.22);
+  border: 1px solid rgba(167, 139, 250, 0.5);
+  color: #c4b5fd;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.thinking-bar .subagent-pill {
+  background: #ede9fe;
+  border-color: #c4b5fd;
+  color: #6d28d9;
+}
+
+.tool-bar.subagent-parent-bar {
+  background: rgba(139, 92, 246, 0.16);
+  border-color: rgba(167, 139, 250, 0.5);
+  color: #ddd6fe;
+}
+
+.tool-bar.subagent-parent-bar .tool-dot {
+  background: #8b5cf6;
+}
+
+.tool-bar.subagent-parent-bar .bar-tool-status,
+.tool-bar.subagent-parent-bar .bar-tool-name,
+.tool-bar.subagent-parent-bar .bar-meta,
+.tool-bar.subagent-parent-bar .bar-chevron {
+  color: #c4b5fd;
 }
 
 .step-bar {
@@ -764,9 +887,48 @@ watch(
   margin-bottom: 5px;
 }
 
+.thinking-detail-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .thinking-detail-meta {
   font-weight: 400;
   color: #71717a;
+}
+
+.copy-inline-btn {
+  border: 1px solid #d4d4d8;
+  background: #ffffff;
+  color: #52525b;
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.copy-inline-btn:hover {
+  border-color: #71717a;
+  color: #18181b;
+}
+
+.bubble-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.footer-action-btn {
+  padding: 0;
+  height: auto;
+  font-size: 11.5px;
+  color: #a1a1aa;
+}
+
+.footer-action-btn:hover {
+  color: #e4e4e7;
 }
 
 .thinking-detail-body {
@@ -874,10 +1036,31 @@ watch(
 }
 
 .composer-area {
+  position: relative;
   padding: 10px 12px 12px;
   border-top: 1px solid #2a2a2e;
   background: #1c1c20;
   flex-shrink: 0;
+}
+
+.scroll-bottom-btn {
+  position: absolute;
+  top: -34px;
+  right: 14px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid #3f3f46;
+  background: rgba(28, 28, 32, 0.92);
+  color: #e4e4e7;
+  font-size: 11.5px;
+  cursor: pointer;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.scroll-bottom-btn:hover {
+  border-color: #1677ff;
+  color: #93c5fd;
 }
 
 .quick-chips {

@@ -165,6 +165,12 @@ export function createMapViewer(container: HTMLElement): Cesium.Viewer {
 
   const viewer = new Cesium.Viewer(container, {
     baseLayer: new Cesium.ImageryLayer(base),
+    // 允许通过 canvas.toDataURL 截取当前 WebGL 三维地球画面（防止截到全黑画布）
+    contextOptions: {
+      webgl: {
+        preserveDrawingBuffer: true,
+      },
+    },
     // 关闭学习阶段用不到的默认小部件，让界面和 DOM 结构更干净
     animation: false,
     timeline: false,
@@ -610,5 +616,87 @@ export async function executeMapActions(viewer: Cesium.Viewer, actions: MapActio
   for (const action of actions) {
     if (viewer.isDestroyed()) return
     await executeMapAction(viewer, action)
+  }
+}
+
+/**
+ * 8. 初代客户端双向工具：读取 Cesium 当前真实相机姿态与视野范围（bbox）
+ */
+export function getLiveCameraInfo(viewer: Cesium.Viewer): Record<string, unknown> {
+  if (viewer.isDestroyed()) {
+    return { ok: false, error: 'Cesium Viewer 已销毁' }
+  }
+  const carto = viewer.camera.positionCartographic
+  const rect = viewer.camera.computeViewRectangle()
+  const round = (n: number, digits = 5) => Number(n.toFixed(digits))
+
+  const info: Record<string, unknown> = {
+    ok: true,
+    lng: round(Cesium.Math.toDegrees(carto.longitude)),
+    lat: round(Cesium.Math.toDegrees(carto.latitude)),
+    heightMeters: Math.round(carto.height),
+    headingDeg: round(Cesium.Math.toDegrees(viewer.camera.heading), 2),
+    pitchDeg: round(Cesium.Math.toDegrees(viewer.camera.pitch), 2),
+    rollDeg: round(Cesium.Math.toDegrees(viewer.camera.roll), 2),
+  }
+  if (rect) {
+    info.viewBbox = {
+      west: round(Cesium.Math.toDegrees(rect.west)),
+      south: round(Cesium.Math.toDegrees(rect.south)),
+      east: round(Cesium.Math.toDegrees(rect.east)),
+      north: round(Cesium.Math.toDegrees(rect.north)),
+    }
+  }
+  return info
+}
+
+/**
+ * 9. 初代客户端双向工具：截取当前三维地球画面（缩放到 maxWidth 的 JPEG Base64）
+ */
+export function captureMapScreenshot(
+  viewer: Cesium.Viewer,
+  maxWidth = 960,
+  quality = 0.72,
+): Record<string, unknown> {
+  if (viewer.isDestroyed()) {
+    return { ok: false, error: 'Cesium Viewer 已销毁' }
+  }
+  try {
+    // 强制同步渲染一帧，确保刚执行的标绘或换底图已绘制到画布
+    viewer.scene.render()
+    const srcCanvas = viewer.scene.canvas
+    const srcW = srcCanvas.width
+    const srcH = srcCanvas.height
+    if (!srcW || !srcH) {
+      return { ok: false, error: '地图画布尺寸为空' }
+    }
+
+    const scale = srcW > maxWidth ? maxWidth / srcW : 1
+    const dstW = Math.max(1, Math.round(srcW * scale))
+    const dstH = Math.max(1, Math.round(srcH * scale))
+
+    const offscreen = document.createElement('canvas')
+    offscreen.width = dstW
+    offscreen.height = dstH
+    const ctx = offscreen.getContext('2d')
+    if (!ctx) {
+      return { ok: false, error: '无法创建离屏 2D 画布' }
+    }
+    ctx.drawImage(srcCanvas, 0, 0, dstW, dstH)
+
+    const dataUrl = offscreen.toDataURL('image/jpeg', quality)
+    return {
+      ok: true,
+      width: dstW,
+      height: dstH,
+      bytes: dataUrl.length,
+      mimeType: 'image/jpeg',
+      dataUrl,
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    }
   }
 }
