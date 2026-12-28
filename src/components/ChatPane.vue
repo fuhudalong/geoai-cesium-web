@@ -4,7 +4,14 @@ import MarkdownIt from 'markdown-it'
 import DOMPurify from 'dompurify'
 import { Bubble, Sender, ThoughtChain } from 'ant-design-x-vue'
 import type { ThoughtChainItemType } from 'ant-design-x-vue'
-import type { AgentEvent, ChatItem, ModelEndpointView, PlanStep, ThinkingLevel } from '../types/geo'
+import type {
+  AgentEvent,
+  ChatItem,
+  KbCollectionView,
+  ModelEndpointView,
+  PlanStep,
+  ThinkingLevel,
+} from '../types/geo'
 
 const props = defineProps<{
   sessionTitle: string
@@ -13,6 +20,8 @@ const props = defineProps<{
   models: ModelEndpointView[]
   selectedModelId: string
   thinkingLevel: ThinkingLevel
+  knowledgeBases: KbCollectionView[]
+  selectedKbIds: string[]
 }>()
 
 const emit = defineEmits<{
@@ -23,6 +32,7 @@ const emit = defineEmits<{
   (e: 'clearMarkers'): void
   (e: 'update:selectedModelId', id: string): void
   (e: 'update:thinkingLevel', level: ThinkingLevel): void
+  (e: 'update:selectedKbIds', ids: string[]): void
 }>()
 
 const THINKING_OPTIONS: Array<{ value: ThinkingLevel; label: string; enLabel: string }> = [
@@ -31,9 +41,9 @@ const THINKING_OPTIONS: Array<{ value: ThinkingLevel; label: string; enLabel: st
   { value: 'high', label: '高', enLabel: 'High' },
 ]
 
-// 可供主对话执行的模型列表（过滤掉未启用或纯 VISION 专用视觉模型）
+// 可供主对话执行的模型列表（过滤掉未启用、纯 VISION 或纯 EMBEDDING 向量模型）
 const selectableModels = computed(() =>
-  props.models.filter((m) => m.enabled && m.role !== 'VISION'),
+  props.models.filter((m) => m.enabled && m.role !== 'VISION' && m.role !== 'EMBEDDING'),
 )
 
 const selectedModelObj = computed(() =>
@@ -97,6 +107,63 @@ const md = new MarkdownIt({
 })
 
 const inputValue = ref('')
+const kbMentionOpen = ref(false)
+const kbMentionQuery = ref('')
+
+const selectedKbs = computed(() =>
+  props.selectedKbIds
+    .map((id) => props.knowledgeBases.find((kb) => kb.id === id))
+    .filter((kb): kb is KbCollectionView => !!kb),
+)
+
+const filteredMentionKbs = computed(() => {
+  const q = kbMentionQuery.value.trim().toLowerCase()
+  if (!q) return props.knowledgeBases
+  return props.knowledgeBases.filter(
+    (kb) => kb.name.toLowerCase().includes(q) || kb.description.toLowerCase().includes(q),
+  )
+})
+
+function handleInputChange(val: string) {
+  inputValue.value = val
+  // 检测输入框末尾是否正在输入 @知识库 关键词（借鉴 ba/web kb-mention.ts）
+  const match = /(?:^|\s)@([^\s@]*)$/.exec(val)
+  if (match && props.knowledgeBases.length > 0) {
+    kbMentionQuery.value = match[1] ?? ''
+    kbMentionOpen.value = true
+  } else {
+    kbMentionOpen.value = false
+    kbMentionQuery.value = ''
+  }
+}
+
+function selectMentionKb(kb: KbCollectionView) {
+  if (!props.selectedKbIds.includes(kb.id)) {
+    emit('update:selectedKbIds', [...props.selectedKbIds, kb.id])
+  }
+  // 清除输入框末尾触发弹层的 @关键词，转为结构化药丸（不靠后端正则抠文本）
+  inputValue.value = inputValue.value.replace(/(^|\s)@[^\s@]*$/, '$1')
+  kbMentionOpen.value = false
+  kbMentionQuery.value = ''
+}
+
+function toggleKbId(kbId: string) {
+  if (props.selectedKbIds.includes(kbId)) {
+    emit(
+      'update:selectedKbIds',
+      props.selectedKbIds.filter((id) => id !== kbId),
+    )
+  } else {
+    emit('update:selectedKbIds', [...props.selectedKbIds, kbId])
+  }
+}
+
+function removeSelectedKb(kbId: string) {
+  emit(
+    'update:selectedKbIds',
+    props.selectedKbIds.filter((id) => id !== kbId),
+  )
+}
 const scrollContainerRef = ref<HTMLElement | null>(null)
 // 智能滚动：仅当用户本来就停在底部附近时，流式输出才自动跟随滚到底部
 const stickToBottom = ref(true)
@@ -597,14 +664,62 @@ watch(
         </a-tag>
       </div>
 
+      <!-- @ 触发的知识库候选弹层（对标 ba kb-mention） -->
+      <div v-if="kbMentionOpen" class="kb-mention-popover">
+        <div class="kb-mention-head">选择要挂载的知识库（@）</div>
+        <div v-if="filteredMentionKbs.length === 0" class="kb-mention-empty">无匹配知识库</div>
+        <button
+          v-for="kb in filteredMentionKbs"
+          :key="kb.id"
+          type="button"
+          class="kb-mention-item"
+          @mousedown.prevent="selectMentionKb(kb)"
+        >
+          <span class="kb-mention-name">@{{ kb.name }}</span>
+          <span class="kb-mention-meta">{{ kb.documentCount }} 篇 · {{ kb.chunkCount }} 切片</span>
+          <span v-if="kb.description" class="kb-mention-desc">{{ kb.description }}</span>
+        </button>
+      </div>
+
+      <!-- 已挂载的 @知识库 药丸条 + 快捷勾选 -->
+      <div v-if="knowledgeBases.length > 0" class="kb-pill-bar">
+        <a-dropdown placement="topLeft" :trigger="['click']" :disabled="isLoading">
+          <button type="button" class="kb-pick-btn" :disabled="isLoading">
+            @ 知识库
+          </button>
+          <template #overlay>
+            <a-menu>
+              <a-menu-item
+                v-for="kb in knowledgeBases"
+                :key="kb.id"
+                @click="toggleKbId(kb.id)"
+              >
+                <span>{{ selectedKbIds.includes(kb.id) ? '✓ ' : '' }}@{{ kb.name }}</span>
+                <span style="margin-left: 8px; color: #71717a; font-size: 11px">
+                  {{ kb.chunkCount }} 切片
+                </span>
+              </a-menu-item>
+            </a-menu>
+          </template>
+        </a-dropdown>
+
+        <span v-for="kb in selectedKbs" :key="kb.id" class="kb-mention-pill">
+          @{{ kb.name }}
+          <button type="button" class="kb-pill-x" @click="removeSelectedKb(kb.id)">×</button>
+        </span>
+        <span v-if="selectedKbs.length === 0" class="kb-auto-hint">
+          输入 @ 可指定知识库（未指定时自动路由）
+        </span>
+      </div>
+
       <Sender
         :value="inputValue"
         :loading="isLoading"
         :suffix="false"
         submit-type="enter"
         :auto-size="{ minRows: 2, maxRows: 5 }"
-        placeholder="给 GeoAI 发指令（Enter 发送，Shift+Enter 换行）…"
-        @change="(val: string) => (inputValue = val)"
+        placeholder="给 GeoAI 发指令，输入 @ 选择知识库（Enter 发送，Shift+Enter 换行）…"
+        @change="handleInputChange"
         @submit="handleSubmit"
         @cancel="emit('cancel')"
       >
@@ -1375,5 +1490,128 @@ watch(
 .quick-tag:hover {
   border-color: #1677ff;
   color: #93c5fd;
+}
+
+/* @ 知识库选择弹层与药丸条（对标 ba kb-mention） */
+.kb-mention-popover {
+  position: relative;
+  margin-bottom: 6px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid #32323a;
+  background: #1b1b20;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  max-height: 200px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.kb-mention-head {
+  padding: 2px 6px 4px;
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.kb-mention-empty {
+  padding: 6px;
+  font-size: 12px;
+  color: #71717a;
+}
+
+.kb-mention-item {
+  width: 100%;
+  text-align: left;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #e4e4e7;
+  cursor: pointer;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.kb-mention-item:hover {
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.kb-mention-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #38bdf8;
+}
+
+.kb-mention-meta {
+  font-size: 11px;
+  color: #a1a1aa;
+  margin-left: auto;
+}
+
+.kb-mention-desc {
+  width: 100%;
+  font-size: 11px;
+  color: #71717a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kb-pill-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.kb-pick-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid #32323a;
+  background: #1c1c22;
+  color: #d4d4d8;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.kb-pick-btn:hover:not(:disabled) {
+  border-color: #38bdf8;
+  color: #38bdf8;
+}
+
+.kb-mention-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.kb-pill-x {
+  border: none;
+  background: transparent;
+  color: #7dd3fc;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.kb-pill-x:hover {
+  color: #ffffff;
+}
+
+.kb-auto-hint {
+  font-size: 11px;
+  color: #71717a;
 }
 </style>

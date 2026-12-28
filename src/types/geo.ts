@@ -86,7 +86,7 @@ export interface AiHealthInfo {
   apiKeyConfigured: boolean
 }
 
-export type ModelRole = 'SMART' | 'FAST' | 'VISION' | 'LOCAL'
+export type ModelRole = 'SMART' | 'FAST' | 'VISION' | 'LOCAL' | 'EMBEDDING'
 export type ThinkingLevel = 'low' | 'medium' | 'high'
 
 export interface ModelEndpointView {
@@ -146,4 +146,60 @@ export interface ChatItem {
   rawActions?: MapAction[]
   agentSteps?: AgentEvent[]
   planSteps?: PlanStep[]
+}
+
+/**
+ * 知识库（RAG）视图类型：与后端 com.learning.ai.rag 一一对应
+ */
+export interface KbCollectionView {
+  id: string
+  name: string
+  description: string
+  documentCount: number
+  chunkCount: number
+  createdAt: string | null
+  updatedAt: string | null
+}
+
+export interface KbDocumentView {
+  id: string
+  kbId: string
+  title: string
+  sourceType: string
+  status: 'pending' | 'ready' | 'failed'
+  errorMessage: string | null
+  chunkCount: number
+  embeddingModel: string | null
+  createdAt: string | null
+  updatedAt: string | null
+}
+
+export interface KbChunkView {
+  id: number
+  docId: string
+  chunkIndex: number
+  heading: string
+  content: string
+}
+
+export interface KbPreviewChunk {
+  index: number
+  heading: string
+  content: string
+}
+
+export interface KnowledgeHit {
+  chunkId: number
+  kbId: string
+  kbName: string
+  docId: string
+  docTitle: string
+  heading: string
+  content: string
+  score: number
+}
+
+export interface KnowledgeSearchResponse {
+  tookMs: number
+  hits: KnowledgeHit[]
 }

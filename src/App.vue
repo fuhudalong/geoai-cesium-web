@@ -5,6 +5,7 @@ import type * as Cesium from 'cesium'
 import {
   deleteSessionApi,
   fetchAiHealth,
+  fetchKbCollections,
   fetchModels,
   fetchSessionDetail,
   fetchSessions,
@@ -23,11 +24,13 @@ import {
   resetView,
 } from './map/cesiumViewer'
 import ChatPane from './components/ChatPane.vue'
+import KnowledgeBasePane from './components/KnowledgeBasePane.vue'
 import ModelConfigPane from './components/ModelConfigPane.vue'
 import type {
   AiHealthInfo,
   ChatItem,
   HistoryEventView,
+  KbCollectionView,
   ModelEndpointView,
   SessionDetailView,
   SessionView,
@@ -48,7 +51,7 @@ const WELCOME_MSG: ChatItem = {
 
 const mapContainerRef = ref<HTMLElement | null>(null)
 const sidebarCollapsed = ref(false)
-const centerView = ref<'chat' | 'models'>('chat')
+const centerView = ref<'chat' | 'models' | 'kb'>('chat')
 
 const health = ref<AiHealthInfo | null>(null)
 const healthError = ref<string | null>(null)
@@ -57,6 +60,8 @@ const currentSessionId = ref<string>('')
 const isLoading = ref(false)
 const messages = ref<ChatItem[]>([{ ...WELCOME_MSG }])
 const models = ref<ModelEndpointView[]>([])
+const knowledgeBases = ref<KbCollectionView[]>([])
+const selectedKbIds = ref<string[]>([])
 // 当前任务选用的模型端点 ID 与思考深度档位（高中低）
 const selectedModelId = ref<string>('')
 const thinkingLevel = ref<ThinkingLevel>('medium')
@@ -78,8 +83,8 @@ function syncSelectedModel(list: ModelEndpointView[]) {
   if (stillValid) return
   const defSmart =
     list.find((m) => m.role === 'SMART' && m.isDefault && m.enabled && m.apiKeyConfigured) ??
-    list.find((m) => m.role !== 'VISION' && m.enabled && m.apiKeyConfigured) ??
-    list.find((m) => m.enabled)
+    list.find((m) => m.role !== 'VISION' && m.role !== 'EMBEDDING' && m.enabled && m.apiKeyConfigured) ??
+    list.find((m) => m.enabled && m.role !== 'EMBEDDING')
   selectedModelId.value = defSmart ? defSmart.id : ''
 }
 
@@ -87,7 +92,7 @@ onMounted(async () => {
   if (mapContainerRef.value) {
     viewer = createMapViewer(mapContainerRef.value)
   }
-  await Promise.all([refreshHealth(), refreshModels(), initSessions()])
+  await Promise.all([refreshHealth(), refreshModels(), refreshKnowledgeBases(), initSessions()])
 })
 
 onBeforeUnmount(() => {
@@ -257,10 +262,28 @@ async function refreshModels() {
   }
 }
 
+async function refreshKnowledgeBases() {
+  try {
+    knowledgeBases.value = await fetchKbCollections()
+    selectedKbIds.value = selectedKbIds.value.filter((id) =>
+      knowledgeBases.value.some((kb) => kb.id === id),
+    )
+  } catch (err) {
+    console.warn('[GeoAI] 获取知识库列表失败:', err)
+  }
+}
+
 async function toggleModelsView() {
   centerView.value = centerView.value === 'models' ? 'chat' : 'models'
   if (centerView.value === 'models') {
     await refreshModels()
+  }
+}
+
+async function toggleKbView() {
+  centerView.value = centerView.value === 'kb' ? 'chat' : 'kb'
+  if (centerView.value === 'kb') {
+    await refreshKnowledgeBases()
   }
 }
 
@@ -378,6 +401,7 @@ async function handleSend(text: string) {
       {
         modelEndpointId: selectedModelId.value || undefined,
         thinkingLevel: thinkingLevel.value,
+        kbIds: selectedKbIds.value,
       },
     )
     sessions.value = await fetchSessions()
@@ -502,14 +526,24 @@ function handleReset() {
           </div>
 
           <div class="sidebar-footer">
-            <a-button
-              size="small"
-              :type="centerView === 'models' ? 'primary' : 'default'"
-              block
-              @click="toggleModelsView"
-            >
-              ⚙ 模型配置
-            </a-button>
+            <div class="footer-btn-row">
+              <a-button
+                size="small"
+                :type="centerView === 'models' ? 'primary' : 'default'"
+                style="flex: 1"
+                @click="toggleModelsView"
+              >
+                ⚙ 模型
+              </a-button>
+              <a-button
+                size="small"
+                :type="centerView === 'kb' ? 'primary' : 'default'"
+                style="flex: 1"
+                @click="toggleKbView"
+              >
+                📚 知识库
+              </a-button>
+            </div>
             <div class="footer-status" @click="refreshHealth" title="点击刷新后端状态">
               <span class="dot" :class="health ? 'ok' : 'err'"></span>
               <span class="status-text">{{ health ? activeSmartModel : (healthError ?? '未连接') }}</span>
@@ -528,6 +562,14 @@ function handleReset() {
             ＋
           </a-button>
           <div class="sidebar-mini-bottom">
+            <a-button
+              size="small"
+              :type="centerView === 'kb' ? 'primary' : 'text'"
+              title="知识库配置"
+              @click="toggleKbView"
+            >
+              📚
+            </a-button>
             <a-button
               size="small"
               :type="centerView === 'models' ? 'primary' : 'text'"
@@ -557,13 +599,22 @@ function handleReset() {
           :models="models"
           :selected-model-id="selectedModelId"
           :thinking-level="thinkingLevel"
+          :knowledge-bases="knowledgeBases"
+          :selected-kb-ids="selectedKbIds"
           @update:selected-model-id="selectedModelId = $event"
           @update:thinking-level="thinkingLevel = $event"
+          @update:selected-kb-ids="selectedKbIds = $event"
           @send="handleSend"
           @cancel="handleCancelStream"
           @rollback="handleRollback"
           @reset-view="handleReset"
           @clear-markers="handleClear"
+        />
+        <KnowledgeBasePane
+          v-else-if="centerView === 'kb'"
+          :collections="knowledgeBases"
+          @update:collections="knowledgeBases = $event"
+          @back="centerView = 'chat'"
         />
         <ModelConfigPane
           v-else
@@ -751,6 +802,11 @@ function handleReset() {
   background: #18181c;
   border-right: 1px solid #2a2a2e;
   min-height: 0;
+}
+
+.footer-btn-row {
+  display: flex;
+  gap: 6px;
 }
 
 .map-pane {

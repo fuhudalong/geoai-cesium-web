@@ -13,12 +13,13 @@ import type {
   ModelRole,
 } from '../types/geo'
 
-const ROLE_ORDER: ModelRole[] = ['SMART', 'FAST', 'VISION', 'LOCAL']
+const ROLE_ORDER: ModelRole[] = ['SMART', 'FAST', 'VISION', 'LOCAL', 'EMBEDDING']
 const ROLE_LABELS: Record<ModelRole, string> = {
   SMART: 'SMART · 主力推理',
   FAST: 'FAST · 快速路由',
   VISION: 'VISION · 多模态视觉',
   LOCAL: 'LOCAL · 本地算力',
+  EMBEDDING: 'EMBEDDING · 语义向量 (RAG)',
 }
 
 const props = defineProps<{

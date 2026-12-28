@@ -1,6 +1,11 @@
 import type {
   AgentEvent,
   AiHealthInfo,
+  KbChunkView,
+  KbCollectionView,
+  KbDocumentView,
+  KbPreviewChunk,
+  KnowledgeSearchResponse,
   ModelEndpointUpsertRequest,
   ModelEndpointView,
   ModelProbeResult,
@@ -36,6 +41,7 @@ export async function streamGeoAgent(
   options?: {
     modelEndpointId?: string | null
     thinkingLevel?: ThinkingLevel
+    kbIds?: string[]
   },
 ): Promise<void> {
   const response = await fetch('/api/geo/agent/stream', {
@@ -49,6 +55,7 @@ export async function streamGeoAgent(
       message,
       modelEndpointId: options?.modelEndpointId || undefined,
       thinkingLevel: options?.thinkingLevel || undefined,
+      kbIds: options?.kbIds && options.kbIds.length > 0 ? options.kbIds : undefined,
     }),
     signal,
   })
@@ -218,4 +225,128 @@ export async function deleteSessionApi(sessionId: string): Promise<void> {
   if (!response.ok) {
     throw new Error(`删除会话失败 (${response.status})`)
   }
+}
+
+/**
+ * 5. 独立知识库（RAG）管理、切片预览与语义召回测试接口（对应后端 KnowledgeController）
+ */
+async function readApiError(response: Response, fallback: string): Promise<string> {
+  try {
+    const data = (await response.json()) as { error?: string; message?: string }
+    if (data.error) return data.error
+    if (data.message) return data.message
+  } catch {
+    // ignore non-json
+  }
+  return `${fallback} (${response.status})`
+}
+
+export async function fetchKbCollections(): Promise<KbCollectionView[]> {
+  const response = await fetch('/api/kb/collections')
+  if (!response.ok) throw new Error(await readApiError(response, '获取知识库列表失败'))
+  return (await response.json()) as KbCollectionView[]
+}
+
+export async function createKbCollection(
+  name: string,
+  description: string,
+): Promise<KbCollectionView> {
+  const response = await fetch('/api/kb/collections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, description }),
+  })
+  if (!response.ok) throw new Error(await readApiError(response, '创建知识库失败'))
+  return (await response.json()) as KbCollectionView
+}
+
+export async function updateKbCollection(
+  kbId: string,
+  name: string,
+  description: string,
+): Promise<KbCollectionView> {
+  const response = await fetch(`/api/kb/collections/${encodeURIComponent(kbId)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, description }),
+  })
+  if (!response.ok) throw new Error(await readApiError(response, '更新知识库失败'))
+  return (await response.json()) as KbCollectionView
+}
+
+export async function deleteKbCollection(kbId: string): Promise<void> {
+  const response = await fetch(`/api/kb/collections/${encodeURIComponent(kbId)}`, {
+    method: 'DELETE',
+  })
+  if (!response.ok) throw new Error(await readApiError(response, '删除知识库失败'))
+}
+
+export async function fetchKbDocuments(kbId: string): Promise<KbDocumentView[]> {
+  const response = await fetch(`/api/kb/collections/${encodeURIComponent(kbId)}/documents`)
+  if (!response.ok) throw new Error(await readApiError(response, '获取文档列表失败'))
+  return (await response.json()) as KbDocumentView[]
+}
+
+export async function ingestKbText(
+  kbId: string,
+  payload: {
+    title: string
+    content: string
+    sourceType?: string
+    maxChars?: number
+    overlap?: number
+  },
+): Promise<KbDocumentView> {
+  const response = await fetch(`/api/kb/collections/${encodeURIComponent(kbId)}/documents/text`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!response.ok) throw new Error(await readApiError(response, '文档入库失败'))
+  return (await response.json()) as KbDocumentView
+}
+
+export async function previewKbChunks(
+  content: string,
+  maxChars?: number,
+  overlap?: number,
+): Promise<KbPreviewChunk[]> {
+  const response = await fetch('/api/kb/chunks/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, maxChars, overlap }),
+  })
+  if (!response.ok) throw new Error(await readApiError(response, '切片预览失败'))
+  return (await response.json()) as KbPreviewChunk[]
+}
+
+export async function fetchKbDocChunks(docId: string): Promise<KbChunkView[]> {
+  const response = await fetch(`/api/kb/documents/${encodeURIComponent(docId)}/chunks`)
+  if (!response.ok) throw new Error(await readApiError(response, '获取切片失败'))
+  return (await response.json()) as KbChunkView[]
+}
+
+export async function deleteKbDocument(docId: string): Promise<void> {
+  const response = await fetch(`/api/kb/documents/${encodeURIComponent(docId)}`, {
+    method: 'DELETE',
+  })
+  if (!response.ok) throw new Error(await readApiError(response, '删除文档失败'))
+}
+
+export async function searchKb(
+  query: string,
+  kbIds?: string[],
+  topK = 5,
+): Promise<KnowledgeSearchResponse> {
+  const response = await fetch('/api/kb/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query,
+      kbIds: kbIds && kbIds.length > 0 ? kbIds : undefined,
+      topK,
+    }),
+  })
+  if (!response.ok) throw new Error(await readApiError(response, '语义召回测试失败'))
+  return (await response.json()) as KnowledgeSearchResponse
 }
