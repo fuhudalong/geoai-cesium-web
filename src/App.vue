@@ -31,6 +31,7 @@ import type {
   ModelEndpointView,
   SessionDetailView,
   SessionView,
+  ThinkingLevel,
 } from './types/geo'
 
 /**
@@ -56,6 +57,9 @@ const currentSessionId = ref<string>('')
 const isLoading = ref(false)
 const messages = ref<ChatItem[]>([{ ...WELCOME_MSG }])
 const models = ref<ModelEndpointView[]>([])
+// 当前任务选用的模型端点 ID 与思考深度档位（高中低）
+const selectedModelId = ref<string>('')
+const thinkingLevel = ref<ThinkingLevel>('medium')
 
 const currentSessionTitle = computed(() => {
   const found = sessions.value.find((s) => s.sessionId === currentSessionId.value)
@@ -63,9 +67,21 @@ const currentSessionTitle = computed(() => {
 })
 
 const activeSmartModel = computed(() => {
+  const chosen = models.value.find((m) => m.id === selectedModelId.value && m.enabled)
+  if (chosen) return chosen.modelName
   const smart = models.value.find((m) => m.role === 'SMART' && m.isDefault && m.enabled)
   return smart ? smart.modelName : health.value?.model ?? '未连接'
 })
+
+function syncSelectedModel(list: ModelEndpointView[]) {
+  const stillValid = list.some((m) => m.id === selectedModelId.value && m.enabled && m.apiKeyConfigured)
+  if (stillValid) return
+  const defSmart =
+    list.find((m) => m.role === 'SMART' && m.isDefault && m.enabled && m.apiKeyConfigured) ??
+    list.find((m) => m.role !== 'VISION' && m.enabled && m.apiKeyConfigured) ??
+    list.find((m) => m.enabled)
+  selectedModelId.value = defSmart ? defSmart.id : ''
+}
 
 onMounted(async () => {
   if (mapContainerRef.value) {
@@ -235,6 +251,7 @@ async function refreshHealth() {
 async function refreshModels() {
   try {
     models.value = await fetchModels()
+    syncSelectedModel(models.value)
   } catch (err) {
     console.warn('[GeoAI] 加载模型列表失败:', err)
   }
@@ -323,6 +340,16 @@ async function handleSend(text: string) {
           return
         }
 
+        // 动态任务进度清单（每次全量覆盖 steps，无需增量 diff）
+        if (ev.type === 'plan_update' && ev.result) {
+          try {
+            reactiveMsg.planSteps = JSON.parse(ev.result)
+          } catch (err) {
+            console.warn('[GeoAI] 解析 plan_update 失败:', ev.result, err)
+          }
+          return
+        }
+
         reactiveMsg.agentSteps!.push(ev)
         if (ev.type === 'tool_result' && ev.actions && ev.actions.length > 0) {
           reactiveMsg.rawActions!.push(...ev.actions)
@@ -332,11 +359,26 @@ async function handleSend(text: string) {
         } else if (ev.type === 'final') {
           reactiveMsg.text = ev.reply ?? reactiveMsg.text
           reactiveMsg.seq = ev.seq
+          // 收口任务进度清单：若模型在最后一步直接输出最终结论而未多耗一轮调 updatePlan，自动将进行中/待办步骤标为已完成
+          if (reactiveMsg.planSteps?.length) {
+            reactiveMsg.planSteps = reactiveMsg.planSteps.map((s) =>
+              s.status === 'in_progress' || s.status === 'pending' ? { ...s, status: 'done' } : s,
+            )
+          }
         } else if (ev.type === 'error') {
           reactiveMsg.text = `执行异常：${ev.result ?? '未知错误'}`
+          if (reactiveMsg.planSteps?.length) {
+            reactiveMsg.planSteps = reactiveMsg.planSteps.map((s) =>
+              s.status === 'in_progress' ? { ...s, status: 'failed' } : s,
+            )
+          }
         }
       },
       controller.signal,
+      {
+        modelEndpointId: selectedModelId.value || undefined,
+        thinkingLevel: thinkingLevel.value,
+      },
     )
     sessions.value = await fetchSessions()
   } catch (err) {
@@ -344,10 +386,20 @@ async function handleSend(text: string) {
       reactiveMsg.text = reactiveMsg.text
         ? `${reactiveMsg.text}\n\n*(已手动停止生成)*`
         : '已手动停止生成。'
+      if (reactiveMsg.planSteps?.length) {
+        reactiveMsg.planSteps = reactiveMsg.planSteps.map((s) =>
+          s.status === 'in_progress' ? { ...s, status: 'failed' } : s,
+        )
+      }
       sessions.value = await fetchSessions().catch(() => sessions.value)
     } else {
       const errMsg = err instanceof Error ? err.message : String(err)
       reactiveMsg.text = `请求失败：${errMsg}`
+      if (reactiveMsg.planSteps?.length) {
+        reactiveMsg.planSteps = reactiveMsg.planSteps.map((s) =>
+          s.status === 'in_progress' ? { ...s, status: 'failed' } : s,
+        )
+      }
     }
   } finally {
     if (activeAbortController === controller) {
@@ -502,6 +554,11 @@ function handleReset() {
           :session-title="currentSessionTitle"
           :messages="messages"
           :is-loading="isLoading"
+          :models="models"
+          :selected-model-id="selectedModelId"
+          :thinking-level="thinkingLevel"
+          @update:selected-model-id="selectedModelId = $event"
+          @update:thinking-level="thinkingLevel = $event"
           @send="handleSend"
           @cancel="handleCancelStream"
           @rollback="handleRollback"
@@ -511,7 +568,7 @@ function handleReset() {
         <ModelConfigPane
           v-else
           :models="models"
-          @update:models="models = $event"
+          @update:models="(next) => { models = next; syncSelectedModel(next) }"
           @back="centerView = 'chat'"
           @health-refresh="refreshHealth"
         />

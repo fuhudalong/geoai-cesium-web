@@ -36,6 +36,7 @@ export type AgentEventType =
   | 'tool_call'
   | 'tool_result'
   | 'client_tool_request'
+  | 'plan_update'
   | 'final'
   | 'error'
 
@@ -86,6 +87,7 @@ export interface AiHealthInfo {
 }
 
 export type ModelRole = 'SMART' | 'FAST' | 'VISION' | 'LOCAL'
+export type ThinkingLevel = 'low' | 'medium' | 'high'
 
 export interface ModelEndpointView {
   id: string
@@ -131,6 +133,11 @@ export interface ModelProbeResult {
   message: string
 }
 
+export interface PlanStep {
+  title: string
+  status: 'pending' | 'in_progress' | 'done' | 'failed'
+}
+
 export interface ChatItem {
   role: 'user' | 'ai'
   text: string
@@ -138,4 +145,5 @@ export interface ChatItem {
   seq?: number | null
   rawActions?: MapAction[]
   agentSteps?: AgentEvent[]
+  planSteps?: PlanStep[]
 }

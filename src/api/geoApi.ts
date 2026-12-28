@@ -6,6 +6,7 @@ import type {
   ModelProbeResult,
   SessionDetailView,
   SessionView,
+  ThinkingLevel,
 } from '../types/geo'
 
 /**
@@ -32,6 +33,10 @@ export async function streamGeoAgent(
   message: string,
   onEvent: (event: AgentEvent) => void,
   signal?: AbortSignal,
+  options?: {
+    modelEndpointId?: string | null
+    thinkingLevel?: ThinkingLevel
+  },
 ): Promise<void> {
   const response = await fetch('/api/geo/agent/stream', {
     method: 'POST',
@@ -39,7 +44,12 @@ export async function streamGeoAgent(
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
     },
-    body: JSON.stringify({ sessionId, message }),
+    body: JSON.stringify({
+      sessionId,
+      message,
+      modelEndpointId: options?.modelEndpointId || undefined,
+      thinkingLevel: options?.thinkingLevel || undefined,
+    }),
     signal,
   })
 

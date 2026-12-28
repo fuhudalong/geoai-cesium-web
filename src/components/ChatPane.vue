@@ -2,13 +2,17 @@
 import { computed, h, nextTick, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import DOMPurify from 'dompurify'
-import { Bubble, Sender } from 'ant-design-x-vue'
-import type { AgentEvent, ChatItem } from '../types/geo'
+import { Bubble, Sender, ThoughtChain } from 'ant-design-x-vue'
+import type { ThoughtChainItemType } from 'ant-design-x-vue'
+import type { AgentEvent, ChatItem, ModelEndpointView, PlanStep, ThinkingLevel } from '../types/geo'
 
 const props = defineProps<{
   sessionTitle: string
   messages: ChatItem[]
   isLoading: boolean
+  models: ModelEndpointView[]
+  selectedModelId: string
+  thinkingLevel: ThinkingLevel
 }>()
 
 const emit = defineEmits<{
@@ -17,7 +21,67 @@ const emit = defineEmits<{
   (e: 'rollback', seq: number): void
   (e: 'resetView'): void
   (e: 'clearMarkers'): void
+  (e: 'update:selectedModelId', id: string): void
+  (e: 'update:thinkingLevel', level: ThinkingLevel): void
 }>()
+
+const THINKING_OPTIONS: Array<{ value: ThinkingLevel; label: string; enLabel: string }> = [
+  { value: 'low', label: '低', enLabel: 'Low' },
+  { value: 'medium', label: '中', enLabel: 'Medium' },
+  { value: 'high', label: '高', enLabel: 'High' },
+]
+
+// 可供主对话执行的模型列表（过滤掉未启用或纯 VISION 专用视觉模型）
+const selectableModels = computed(() =>
+  props.models.filter((m) => m.enabled && m.role !== 'VISION'),
+)
+
+const selectedModelObj = computed(() =>
+  selectableModels.value.find((m) => m.id === props.selectedModelId) ?? null,
+)
+
+const supportsThinking = computed(() => !!selectedModelObj.value?.supportsThinking)
+
+const currentThinkingLabel = computed(
+  () => THINKING_OPTIONS.find((o) => o.value === props.thinkingLevel)?.enLabel ?? 'Medium',
+)
+
+/** 将后端 updatePlan 推送的 PlanStep[] 映射为 ant-design-x-vue 原生 ThoughtChain 节点 */
+function toThoughtChainItems(steps?: PlanStep[]): ThoughtChainItemType[] {
+  if (!steps?.length) return []
+  return steps.map((ps, idx) => ({
+    key: `plan-${idx}`,
+    title: ps.title,
+    status:
+      ps.status === 'done'
+        ? 'success'
+        : ps.status === 'in_progress'
+          ? 'loading'
+          : ps.status === 'failed'
+            ? 'error'
+            : undefined,
+    blink: ps.status === 'in_progress',
+  }))
+}
+
+/** 复用 ant-design-vue 原生 a-dropdown + a-menu + a-sub-menu 处理模型与思考强度级联选择 */
+function handleModelMenuClick(info: { key: string | number }) {
+  const key = String(info.key)
+  if (key.startsWith('think::')) {
+    const [, modelId, level] = key.split('::')
+    if (modelId && (level === 'low' || level === 'medium' || level === 'high')) {
+      emit('update:selectedModelId', modelId)
+      emit('update:thinkingLevel', level)
+    }
+    return
+  }
+  if (key.startsWith('model::')) {
+    const modelId = key.slice('model::'.length)
+    if (modelId) {
+      emit('update:selectedModelId', modelId)
+    }
+  }
+}
 
 const QUICK_PROMPTS = [
   { label: '🌃 暗黑故宫', text: '把底图换成 Carto 暗黑底图，查一下北京故宫坐标并飞过去打个青色标注' },
@@ -318,9 +382,28 @@ watch(
           :content="entry.item.text || (isLoading && entry.isLast ? '思考与执行中…' : '')"
           :content-render="entry.item.role === 'ai' ? renderMarkdownVNode : undefined"
         >
-          <template v-if="entry.item.role === 'ai' && entry.timeline.length > 0" #header>
-            <!-- 整条思考与工具链路外层可折叠 -->
-            <div class="process-wrap">
+          <template
+            v-if="entry.item.role === 'ai' && (entry.timeline.length > 0 || (entry.item.planSteps && entry.item.planSteps.length > 0))"
+            #header
+          >
+            <!-- 必须用纵向容器包裹：Ant Design X 的 .ant-bubble-header 默认横向 flex，不包会把任务清单挤到思考过程侧面 -->
+            <div class="bubble-header-stack">
+              <!-- 复用 ant-design-x-vue 原生 ThoughtChain 渲染任务进度清单（固定位于思考过程正上方） -->
+              <div
+                v-if="entry.item.planSteps && entry.item.planSteps.length > 0"
+                class="plan-chain-wrap"
+              >
+                <div class="plan-card-head">
+                  <span class="plan-card-title">任务进度</span>
+                  <span class="plan-card-count">
+                    {{ entry.item.planSteps.filter((s) => s.status === 'done').length }}/{{ entry.item.planSteps.length }}
+                  </span>
+                </div>
+                <ThoughtChain :items="toThoughtChainItems(entry.item.planSteps)" />
+              </div>
+
+              <!-- 整条思考与工具链路外层可折叠 -->
+              <div v-if="entry.timeline.length > 0" class="process-wrap">
               <button
                 type="button"
                 class="process-toggle"
@@ -464,6 +547,7 @@ watch(
                 </details>
               </div>
             </div>
+            </div>
           </template>
 
           <template v-if="entry.item.role === 'ai' && (entry.item.text || entry.item.seq != null)" #footer>
@@ -516,12 +600,93 @@ watch(
       <Sender
         :value="inputValue"
         :loading="isLoading"
+        :suffix="false"
         submit-type="enter"
-        placeholder="给 GeoAI 发指令（Enter 发送，Shift+Enter 换行，生成中可点右侧按钮停止）…"
+        :auto-size="{ minRows: 2, maxRows: 5 }"
+        placeholder="给 GeoAI 发指令（Enter 发送，Shift+Enter 换行）…"
         @change="(val: string) => (inputValue = val)"
         @submit="handleSubmit"
         @cancel="emit('cancel')"
-      />
+      >
+        <!-- 复用 Sender #footer 插槽：左下角放模型+思考强度级联菜单，右下角放发送/停止按钮 -->
+        <template #footer="{ info: { components: { SendButton, LoadingButton } } }">
+          <div class="sender-footer-bar">
+            <a-dropdown
+              placement="topLeft"
+              :trigger="['click']"
+              :disabled="isLoading || selectableModels.length === 0"
+            >
+              <button
+                type="button"
+                class="model-trigger"
+                :disabled="isLoading || selectableModels.length === 0"
+              >
+                <span class="model-spark">✦</span>
+                <span class="model-trigger-name">
+                  {{ selectedModelObj ? selectedModelObj.displayName : '选择执行模型' }}
+                </span>
+                <span v-if="supportsThinking" class="model-trigger-level">
+                  {{ currentThinkingLabel }}
+                </span>
+                <span class="model-trigger-caret">⌄</span>
+              </button>
+
+              <template #overlay>
+                <a-menu class="model-cascade-menu" @click="handleModelMenuClick">
+                  <a-menu-item-group title="Model">
+                    <template v-for="m in selectableModels" :key="m.id">
+                      <a-sub-menu
+                        v-if="m.supportsThinking && m.apiKeyConfigured"
+                        :key="`sub::${m.id}`"
+                      >
+                        <template #title>
+                          <span class="cascade-row">
+                            <span class="model-spark">✦</span>
+                            <span class="cascade-name">{{ m.displayName }}</span>
+                            <span class="cascade-meta">
+                              {{ m.id === selectedModelId ? currentThinkingLabel : 'Thinking' }}
+                            </span>
+                          </span>
+                        </template>
+                        <a-menu-item-group title="Thinking">
+                          <a-menu-item
+                            v-for="opt in THINKING_OPTIONS"
+                            :key="`think::${m.id}::${opt.value}`"
+                          >
+                            <span
+                              class="cascade-sub-row"
+                              :class="{ active: m.id === selectedModelId && thinkingLevel === opt.value }"
+                            >
+                              <span>{{ opt.enLabel }}</span>
+                              <span class="cascade-meta">{{ opt.label }}</span>
+                            </span>
+                          </a-menu-item>
+                        </a-menu-item-group>
+                      </a-sub-menu>
+
+                      <a-menu-item
+                        v-else
+                        :key="`model::${m.id}`"
+                        :disabled="!m.apiKeyConfigured"
+                      >
+                        <span class="cascade-row">
+                          <span class="model-spark">✦</span>
+                          <span class="cascade-name">{{ m.displayName }}</span>
+                          <span class="cascade-meta">
+                            {{ m.apiKeyConfigured ? m.role : '缺Key' }}
+                          </span>
+                        </span>
+                      </a-menu-item>
+                    </template>
+                  </a-menu-item-group>
+                </a-menu>
+              </template>
+            </a-dropdown>
+
+            <component :is="isLoading ? LoadingButton : SendButton" />
+          </div>
+        </template>
+      </Sender>
     </div>
   </div>
 </template>
@@ -573,12 +738,52 @@ watch(
   width: 100%;
 }
 
+.bubble-row :deep(.ant-bubble-header) {
+  width: 100%;
+}
+
+.bubble-header-stack {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .process-wrap {
   width: 100%;
   display: flex;
   flex-direction: column;
   gap: 5px;
   margin-bottom: 6px;
+}
+
+.plan-chain-wrap {
+  width: 100%;
+  padding: 8px 10px 4px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid #2e2e36;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.plan-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.plan-card-title {
+  font-weight: 600;
+  color: #e4e4e7;
+}
+
+.plan-card-count {
+  font-family: Consolas, 'JetBrains Mono', monospace;
+  color: #4ade80;
 }
 
 .process-toggle {
@@ -1068,6 +1273,97 @@ watch(
   flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 8px;
+}
+
+/* Sender 底部栏：左下模型+思考级联触发器，右下发送/停止按钮 */
+.sender-footer-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.model-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #e4e4e7;
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.model-trigger:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: #32323a;
+}
+
+.model-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.model-spark {
+  font-size: 12px;
+  background: linear-gradient(135deg, #38bdf8, #818cf8, #c084fc);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  flex-shrink: 0;
+}
+
+.model-trigger-name {
+  font-weight: 500;
+  color: #f4f4f5;
+  max-width: 185px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-trigger-level {
+  color: #a1a1aa;
+  font-size: 12px;
+}
+
+.model-trigger-caret {
+  color: #71717a;
+  font-size: 12px;
+  transform: translateY(-2px);
+}
+
+.cascade-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.cascade-name {
+  font-weight: 500;
+  color: #f4f4f5;
+}
+
+.cascade-meta {
+  font-size: 11px;
+  color: #a1a1aa;
+}
+
+.cascade-sub-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 96px;
+  gap: 12px;
+}
+
+.cascade-sub-row.active {
+  font-weight: 600;
+  color: #ffffff;
 }
 
 .quick-tag {
