@@ -52,6 +52,17 @@ export async function streamGeoAgent(
   const decoder = new TextDecoder('utf-8')
   let buffer = ''
 
+  const emitLine = (line: string) => {
+    if (!line.startsWith('data:')) return
+    const raw = line.slice(5).trim()
+    if (!raw) return
+    try {
+      onEvent(JSON.parse(raw) as AgentEvent)
+    } catch (err) {
+      console.warn('[GeoAI] 跳过无法解析的 SSE 行:', raw, err)
+    }
+  }
+
   while (true) {
     const { done, value } = await reader.read()
     if (done) break
@@ -61,15 +72,15 @@ export async function streamGeoAgent(
     buffer = lines.pop() ?? ''
 
     for (const line of lines) {
-      if (line.startsWith('data:')) {
-        const raw = line.slice(5).trim()
-        if (!raw) continue
-        try {
-          onEvent(JSON.parse(raw) as AgentEvent)
-        } catch (err) {
-          console.warn('[GeoAI] 跳过无法解析的 SSE 行:', raw, err)
-        }
-      }
+      emitLine(line)
+    }
+  }
+
+  // Flush 解码器残余字节与最后一行（无末尾换行符时）
+  buffer += decoder.decode()
+  if (buffer.trim()) {
+    for (const line of buffer.split('\n')) {
+      emitLine(line)
     }
   }
 }
@@ -91,16 +102,6 @@ export async function setDefaultModel(id: string): Promise<ModelEndpointView[]> 
   })
   if (!response.ok) {
     throw new Error(`切换默认模型失败 (${response.status})`)
-  }
-  return (await response.json()) as ModelEndpointView[]
-}
-
-export async function toggleModelEnabled(id: string): Promise<ModelEndpointView[]> {
-  const response = await fetch(`/api/llm/models/${encodeURIComponent(id)}/toggle`, {
-    method: 'POST',
-  })
-  if (!response.ok) {
-    throw new Error(`切换模型状态失败 (${response.status})`)
   }
   return (await response.json()) as ModelEndpointView[]
 }

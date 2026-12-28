@@ -149,10 +149,16 @@ async function handleDelete(m: ModelEndpointView) {
   try {
     const updated = await deleteModel(m.id)
     emit('update:models', updated)
+    emit('healthRefresh')
     errorMsg.value = null
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '删除失败'
   }
+}
+
+function handleCancelModal() {
+  errorMsg.value = null
+  editing.value = null
 }
 </script>
 
@@ -211,9 +217,15 @@ async function handleDelete(m: ModelEndpointView) {
               测速
             </a-button>
             <a-button size="small" type="text" @click="openEdit(m)">编辑</a-button>
-            <a-button v-if="!m.isDefault" size="small" type="text" danger @click="handleDelete(m)">
-              删除
-            </a-button>
+            <a-popconfirm
+              v-if="!m.isDefault"
+              :title="`确定删除模型端点「${m.displayName}」？`"
+              ok-text="删除"
+              cancel-text="取消"
+              @confirm="handleDelete(m)"
+            >
+              <a-button size="small" type="text" danger>删除</a-button>
+            </a-popconfirm>
           </div>
           <div
             v-if="probeResults[m.id]"
@@ -238,6 +250,7 @@ async function handleDelete(m: ModelEndpointView) {
       cancel-text="取消"
       width="480px"
       @ok="handleSave"
+      @cancel="handleCancelModal"
     >
       <a-alert v-if="errorMsg" :message="errorMsg" type="error" show-icon class="mb-10" />
       <a-form v-if="editing" layout="vertical" size="small">

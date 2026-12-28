@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { h, nextTick, ref, watch } from 'vue'
+import { computed, h, nextTick, ref, watch } from 'vue'
 import MarkdownIt from 'markdown-it'
 import DOMPurify from 'dompurify'
-import { Bubble, Sender, Think } from 'ant-design-x-vue'
+import { Bubble, Sender } from 'ant-design-x-vue'
 import type { AgentEvent, ChatItem } from '../types/geo'
 
 const props = defineProps<{
@@ -40,24 +40,183 @@ function renderMarkdownVNode(content: string) {
   return h('div', { class: 'md-body', innerHTML: html })
 }
 
-function extractThinkingText(steps?: AgentEvent[]): string {
-  if (!steps?.length) return ''
-  return steps
-    .filter((s) => s.type === 'thinking' && s.result)
-    .map((s) => (s.step ? `[第 ${s.step} 步] ${s.result}` : s.result))
-    .join('\n\n')
-}
+type TimelineNode =
+  | {
+      kind: 'thinking'
+      step: number | null
+      text: string
+      durationMs: number | null
+    }
+  | {
+      kind: 'tool'
+      step: number | null
+      tool: string
+      args: string | null
+      result: string | null
+      durationMs: number | null
+      status: 'running' | 'done'
+    }
+  | {
+      kind: 'error'
+      step: number | null
+      message: string
+    }
 
-function extractToolEvents(steps?: AgentEvent[]): AgentEvent[] {
+/**
+ * 将后端按真实时间顺序推送的 agentSteps（thinking / tool_call / tool_result / error）
+ * 归并为一条交错时间线，保留“思考 -> 调工具 -> 看结果 -> 继续思考”的因果顺序。
+ */
+function buildTimeline(steps?: AgentEvent[]): TimelineNode[] {
   if (!steps?.length) return []
-  return steps.filter(
-    (s) => s.type === 'tool_call' || s.type === 'tool_result' || s.type === 'error',
-  )
+  const nodes: TimelineNode[] = []
+
+  for (const ev of steps) {
+    if (ev.type === 'thinking' && ev.result) {
+      nodes.push({
+        kind: 'thinking',
+        step: ev.step,
+        text: ev.result,
+        durationMs: ev.durationMs,
+      })
+    } else if (ev.type === 'tool_call') {
+      nodes.push({
+        kind: 'tool',
+        step: ev.step,
+        tool: ev.tool ?? 'tool',
+        args: ev.args,
+        result: null,
+        durationMs: null,
+        status: 'running',
+      })
+    } else if (ev.type === 'tool_result') {
+      const toolName = ev.tool ?? 'tool'
+      // 优先配对同工具最近一条处于 running 状态的调用记录
+      let matched: Extract<TimelineNode, { kind: 'tool' }> | undefined
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const node = nodes[i]
+        if (node.kind === 'tool' && node.status === 'running' && node.tool === toolName) {
+          matched = node
+          break
+        }
+      }
+      if (matched) {
+        matched.result = ev.result
+        matched.durationMs = ev.durationMs
+        matched.status = 'done'
+      } else {
+        nodes.push({
+          kind: 'tool',
+          step: ev.step,
+          tool: toolName,
+          args: null,
+          result: ev.result,
+          durationMs: ev.durationMs,
+          status: 'done',
+        })
+      }
+    } else if (ev.type === 'error') {
+      nodes.push({
+        kind: 'error',
+        step: ev.step,
+        message: ev.result ?? '执行异常',
+      })
+    }
+  }
+
+  return nodes
 }
 
-function isThinkingNow(item: ChatItem, idx: number): boolean {
-  return props.isLoading && idx === props.messages.length - 1 && !item.text
+const expandedToolKeys = ref<Record<string, boolean>>({})
+const expandedThinkingKeys = ref<Record<string, boolean>>({})
+const collapsedProcessKeys = ref<Record<number, boolean>>({})
+const thinkingBoxRefs = new Map<string, HTMLElement>()
+
+function setThinkingBoxRef(key: string, el: unknown) {
+  if (el instanceof HTMLElement) {
+    thinkingBoxRefs.set(key, el)
+  } else {
+    thinkingBoxRefs.delete(key)
+  }
 }
+
+function toggleToolExpand(key: string) {
+  expandedToolKeys.value[key] = !expandedToolKeys.value[key]
+}
+
+function toggleThinkingExpand(key: string) {
+  const next = !expandedThinkingKeys.value[key]
+  expandedThinkingKeys.value[key] = next
+  if (next) {
+    void nextTick(() => {
+      const box = thinkingBoxRefs.get(key)
+      if (box) box.scrollTop = box.scrollHeight
+    })
+  }
+}
+
+function toggleProcessCollapse(msgIdx: number) {
+  collapsedProcessKeys.value[msgIdx] = !collapsedProcessKeys.value[msgIdx]
+}
+
+function getThinkingPreview(text: string): string {
+  const flat = text.replace(/\s+/g, ' ').trim()
+  if (flat.length <= 56) return flat
+  return `…${flat.slice(-56)}`
+}
+
+function formatToolDuration(ms: number | null): string {
+  if (ms == null) return ''
+  if (ms < 1000) return `${Math.round(ms)}ms`
+  const seconds = ms / 1000
+  if (seconds < 60) return `${seconds.toFixed(1)}s`
+  const minutes = Math.floor(seconds / 60)
+  const remaining = Math.round(seconds % 60)
+  return remaining > 0 ? `${minutes}m${remaining}s` : `${minutes}m`
+}
+
+function formatArgs(args: string | null): string {
+  if (!args) return ''
+  try {
+    return JSON.stringify(JSON.parse(args), null, 2)
+  } catch {
+    return args
+  }
+}
+
+const renderedMessages = computed(() => {
+  const lastIdx = props.messages.length - 1
+  return props.messages.map((item, idx) => {
+    const isLast = idx === lastIdx
+    const timeline = buildTimeline(item.agentSteps)
+    const toolCount = timeline.filter((n) => n.kind === 'tool').length
+    const thinkingCount = timeline.filter((n) => n.kind === 'thinking').length
+    const timelineTextLen = timeline.reduce((sum, n) => {
+      if (n.kind === 'thinking') return sum + n.text.length
+      if (n.kind === 'tool') return sum + (n.args?.length ?? 0) + (n.result?.length ?? 0)
+      return sum + n.message.length
+    }, 0)
+    // 与 ba AssistantTurnBlock 一致：仅当该思考条本身是当前最后一个节点且正文未开始时才标记为“正在思考”
+    const activeThinkingIdx =
+      props.isLoading && isLast && !item.text && timeline.length > 0 && timeline[timeline.length - 1].kind === 'thinking'
+        ? timeline.length - 1
+        : -1
+    const isProcessRunning = props.isLoading && isLast && !item.text
+    const isBubbleLoading =
+      item.role === 'ai' && props.isLoading && isLast && !item.text && timeline.length === 0
+    return {
+      item,
+      idx,
+      isLast,
+      timeline,
+      toolCount,
+      thinkingCount,
+      timelineTextLen,
+      activeThinkingIdx,
+      isProcessRunning,
+      isBubbleLoading,
+    }
+  })
+})
 
 function handleSubmit(message: string) {
   const text = (message || inputValue.value).trim()
@@ -72,15 +231,28 @@ function handleQuickSend(text: string) {
 }
 
 watch(
-  () => [
-    props.messages.length,
-    props.messages[props.messages.length - 1]?.text,
-    props.messages[props.messages.length - 1]?.agentSteps?.length,
-  ],
+  () => {
+    const last = renderedMessages.value[renderedMessages.value.length - 1]
+    return [
+      renderedMessages.value.length,
+      last?.item.text.length ?? 0,
+      last?.timeline.length ?? 0,
+      last?.timelineTextLen ?? 0,
+    ]
+  },
   async () => {
     await nextTick()
     if (scrollContainerRef.value) {
       scrollContainerRef.value.scrollTop = scrollContainerRef.value.scrollHeight
+    }
+    // 正在流式输出的思考小框如果处于展开状态，同步自动滚到底部
+    const last = renderedMessages.value[renderedMessages.value.length - 1]
+    if (last && last.activeThinkingIdx >= 0) {
+      const key = `${last.idx}-${last.activeThinkingIdx}`
+      if (expandedThinkingKeys.value[key]) {
+        const box = thinkingBoxRefs.get(key)
+        if (box) box.scrollTop = box.scrollHeight
+      }
     }
   },
 )
@@ -97,67 +269,151 @@ watch(
     </header>
 
     <div ref="scrollContainerRef" class="messages-scroll">
-      <div v-for="(item, idx) in messages" :key="idx" class="bubble-row">
+      <div v-for="entry in renderedMessages" :key="entry.idx" class="bubble-row">
         <Bubble
-          :placement="item.role === 'user' ? 'end' : 'start'"
-          :variant="item.role === 'user' ? 'filled' : 'borderless'"
-          :loading="item.role === 'ai' && isLoading && idx === messages.length - 1 && !item.text && !extractThinkingText(item.agentSteps)"
-          :content="item.text || (isLoading && idx === messages.length - 1 ? '思考与执行中…' : '')"
-          :content-render="item.role === 'ai' ? renderMarkdownVNode : undefined"
+          :placement="entry.item.role === 'user' ? 'end' : 'start'"
+          :variant="entry.item.role === 'user' ? 'filled' : 'borderless'"
+          :loading="entry.isBubbleLoading"
+          :content="entry.item.text || (isLoading && entry.isLast ? '思考与执行中…' : '')"
+          :content-render="entry.item.role === 'ai' ? renderMarkdownVNode : undefined"
         >
-          <template v-if="item.role === 'ai'" #header>
-            <div class="ai-header-stack">
-              <!-- 1. Ant Design X Vue 原生 Think 折叠思考卡片 -->
-              <Think
-                v-if="extractThinkingText(item.agentSteps)"
-                :title="isThinkingNow(item, idx) ? '深度思考中…' : '已深度思考'"
-                :loading="isThinkingNow(item, idx)"
-                :default-expanded="isLoading && idx === messages.length - 1"
-                class="think-card"
+          <template v-if="entry.item.role === 'ai' && entry.timeline.length > 0" #header>
+            <!-- 整条思考与工具链路外层可折叠 -->
+            <div class="process-wrap">
+              <button
+                type="button"
+                class="process-toggle"
+                @click="toggleProcessCollapse(entry.idx)"
               >
-                <div class="think-text">{{ extractThinkingText(item.agentSteps) }}</div>
-              </Think>
+                <span
+                  class="process-toggle-chevron"
+                  :class="{ open: !collapsedProcessKeys[entry.idx] }"
+                >▸</span>
+                <span v-if="entry.isProcessRunning" class="process-toggle-dot"></span>
+                <span class="process-toggle-text">
+                  {{ entry.isProcessRunning ? '思考与执行中…' : '思考与执行过程' }}
+                  <span class="process-toggle-meta">
+                    · {{ entry.thinkingCount }} 段思考
+                    <template v-if="entry.toolCount > 0"> · {{ entry.toolCount }} 次工具</template>
+                  </span>
+                </span>
+              </button>
 
-              <!-- 2. 工具执行轨迹折叠栏 -->
-              <details
-                v-if="extractToolEvents(item.agentSteps).length > 0"
-                class="tool-trace"
-                :open="isLoading && idx === messages.length - 1"
-              >
-                <summary>
-                  🔧 工具执行轨迹 ·
-                  {{ item.agentSteps?.filter((s) => s.type === 'tool_result').length ?? 0 }} 次调用
-                </summary>
-                <div class="trace-list">
-                  <div
-                    v-for="(ev, sIdx) in extractToolEvents(item.agentSteps)"
-                    :key="sIdx"
-                    class="trace-item"
-                    :class="ev.type"
-                  >
-                    <span v-if="ev.type === 'tool_call'">▶ {{ ev.tool }}({{ ev.args }})</span>
-                    <span v-else-if="ev.type === 'tool_result'">
-                      ✅ {{ ev.tool }}（{{ ev.durationMs }}ms）{{ ev.result }}
-                    </span>
-                    <span v-else-if="ev.type === 'error'">❌ {{ ev.result }}</span>
+              <!-- 独立链路交替展示：白条（思考，单行滚动，点击在对话内展开滚动小框） <-> 绿条（工具调用，点击内联展开） -->
+              <div v-show="!collapsedProcessKeys[entry.idx]" class="process-bars">
+                <template v-for="(node, nIdx) in entry.timeline" :key="`${entry.idx}-${nIdx}`">
+                  <!-- 1. 思考白条 -->
+                  <div v-if="node.kind === 'thinking'" class="step-item">
+                    <button
+                      type="button"
+                      class="step-bar thinking-bar"
+                      :class="{
+                        active: nIdx === entry.activeThinkingIdx,
+                        expanded: !!expandedThinkingKeys[`${entry.idx}-${nIdx}`],
+                      }"
+                      @click="toggleThinkingExpand(`${entry.idx}-${nIdx}`)"
+                    >
+                      <span class="bar-dot thinking-dot"></span>
+                      <span class="bar-label">
+                        {{ nIdx === entry.activeThinkingIdx ? '正在思考' : '已思考' }}
+                      </span>
+                      <span class="bar-scroll-preview">
+                        {{ getThinkingPreview(node.text) }}
+                      </span>
+                      <span class="thinking-badge">
+                        {{ expandedThinkingKeys[`${entry.idx}-${nIdx}`] ? '收起' : '思考详情' }}
+                      </span>
+                      <span v-if="node.durationMs != null" class="bar-meta">
+                        {{ formatToolDuration(node.durationMs) }}
+                      </span>
+                    </button>
+                    <!-- 对话内展开的思考详情小框（流式时自动滚动刷新） -->
+                    <div
+                      v-if="expandedThinkingKeys[`${entry.idx}-${nIdx}`]"
+                      :ref="(el) => setThinkingBoxRef(`${entry.idx}-${nIdx}`, el)"
+                      class="step-detail thinking-detail"
+                    >
+                      <div class="thinking-detail-head">
+                        <span>{{ node.step != null ? `Step ${node.step} · 思考详情` : '思考详情' }}</span>
+                        <span class="thinking-detail-meta">
+                          {{ node.text.length }} 字
+                          <template v-if="node.durationMs != null">
+                            · {{ formatToolDuration(node.durationMs) }}
+                          </template>
+                        </span>
+                      </div>
+                      <div class="thinking-detail-body">{{ node.text }}</div>
+                    </div>
                   </div>
-                </div>
-                <pre v-if="item.rawActions && item.rawActions.length > 0" class="raw-json">{{
-                  JSON.stringify(item.rawActions, null, 2)
-                }}</pre>
-              </details>
+
+                  <!-- 2. 工具调用绿条 -->
+                  <div v-else-if="node.kind === 'tool'" class="step-item">
+                    <button
+                      type="button"
+                      class="step-bar tool-bar"
+                      :class="{
+                        running: node.status === 'running',
+                        expanded: !!expandedToolKeys[`${entry.idx}-${nIdx}`],
+                      }"
+                      @click="toggleToolExpand(`${entry.idx}-${nIdx}`)"
+                    >
+                      <span
+                        class="bar-chevron"
+                        :class="{ open: !!expandedToolKeys[`${entry.idx}-${nIdx}`] }"
+                      >▸</span>
+                      <span class="bar-dot tool-dot">{{ node.status === 'done' ? '✓' : '…' }}</span>
+                      <span class="bar-tool-status">
+                        {{ node.status === 'done' ? '已完成' : '执行中' }}
+                      </span>
+                      <span class="bar-tool-name">{{ node.tool }}</span>
+                      <span v-if="node.durationMs != null" class="bar-meta bar-mono">
+                        {{ formatToolDuration(node.durationMs) }}
+                      </span>
+                    </button>
+                    <div v-if="expandedToolKeys[`${entry.idx}-${nIdx}`]" class="step-detail tool-detail">
+                      <div class="detail-label">工具</div>
+                      <div class="detail-mono">{{ node.tool }}</div>
+                      <template v-if="node.args">
+                        <div class="detail-label">参数</div>
+                        <pre class="detail-pre">{{ formatArgs(node.args) }}</pre>
+                      </template>
+                      <template v-if="node.result">
+                        <div class="detail-label">结果</div>
+                        <pre class="detail-pre">{{ node.result }}</pre>
+                      </template>
+                    </div>
+                  </div>
+
+                  <!-- 3. 异常红条 -->
+                  <div v-else class="step-bar error-bar">
+                    <span>✕</span>
+                    <span class="error-text">{{ node.message }}</span>
+                  </div>
+                </template>
+
+                <!-- 地图原始动作 JSON（可选展开） -->
+                <details
+                  v-if="entry.item.rawActions && entry.item.rawActions.length > 0"
+                  class="tl-raw-wrap"
+                >
+                  <summary class="tl-raw-summary">
+                    查看地图指令 JSON（{{ entry.item.rawActions.length }} 条）
+                  </summary>
+                  <pre class="raw-json">{{ JSON.stringify(entry.item.rawActions, null, 2) }}</pre>
+                </details>
+              </div>
             </div>
           </template>
 
-          <template v-if="item.role === 'ai' && item.seq != null" #footer>
+          <template v-if="entry.item.role === 'ai' && entry.item.seq != null" #footer>
             <a-button
               size="small"
               type="link"
               class="rollback-btn"
               :disabled="isLoading"
-              @click="emit('rollback', item.seq)"
+              @click="emit('rollback', entry.item.seq)"
             >
-              ↺ 撤回到此步 (seq {{ item.seq }})
+              ↺ 撤回到此步 (seq {{ entry.item.seq }})
             </a-button>
           </template>
         </Bubble>
@@ -236,58 +492,312 @@ watch(
   width: 100%;
 }
 
-.ai-header-stack {
+.process-wrap {
   width: 100%;
   display: flex;
   flex-direction: column;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.process-toggle {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
-  margin-bottom: 4px;
-}
-
-.think-text {
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-size: 12px;
-  line-height: 1.55;
-  color: #c7d2fe;
-}
-
-.tool-trace {
-  padding: 6px 10px;
-  border-radius: 8px;
-  background: #1b1b20;
-  border: 1px solid #2e2e36;
-  font-size: 11.5px;
-}
-
-.tool-trace summary {
-  cursor: pointer;
+  width: fit-content;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
   color: #a1a1aa;
-  user-select: none;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
 }
 
-.trace-list {
-  margin-top: 6px;
+.process-toggle:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: #e4e4e7;
+}
+
+.process-toggle-chevron {
+  font-size: 10.5px;
+  transition: transform 0.15s ease;
+}
+
+.process-toggle-chevron.open {
+  transform: rotate(90deg);
+}
+
+.process-toggle-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #4ade80;
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}
+
+.process-toggle-meta {
+  color: #71717a;
+}
+
+.process-bars {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.step-item {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-.trace-item {
-  word-break: break-word;
-  line-height: 1.45;
+.step-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: filter 0.15s ease, border-color 0.15s ease;
+  overflow: hidden;
 }
 
-.trace-item.tool_call {
-  color: #fbbf24;
+.step-bar:hover {
+  filter: brightness(1.06);
 }
 
-.trace-item.tool_result {
+/* 思考：白色滚动条 */
+.thinking-bar {
+  background: #f4f4f5;
+  border: 1px solid #e4e4e7;
+  color: #27272a;
+}
+
+.thinking-bar.active .thinking-dot {
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}
+
+.thinking-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #52525b;
+  flex-shrink: 0;
+}
+
+.bar-label {
+  font-weight: 600;
+  color: #18181b;
+  flex-shrink: 0;
+}
+
+.bar-scroll-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: #52525b;
+}
+
+.thinking-bar .bar-meta,
+.thinking-bar .bar-chevron {
+  color: #71717a;
+}
+
+/* 工具调用：绿色条 */
+.tool-bar {
+  background: rgba(22, 163, 74, 0.16);
+  border: 1px solid rgba(34, 197, 94, 0.42);
+  color: #bbf7d0;
+}
+
+.tool-bar.running {
+  border-color: rgba(74, 222, 128, 0.85);
+}
+
+.tool-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #16a34a;
+  color: #ffffff;
+  font-size: 9.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.bar-tool-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: Consolas, 'JetBrains Mono', monospace;
+  font-weight: 600;
+  color: #86efac;
+}
+
+.bar-meta {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #86efac;
+  opacity: 0.8;
+}
+
+.bar-chevron {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: #86efac;
+  opacity: 0.85;
+  transition: transform 0.15s ease;
+}
+
+.bar-chevron.open {
+  transform: rotate(90deg);
+}
+
+.thinking-badge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #e4e4e7;
+  color: #3f3f46;
+  font-size: 10px;
+  line-height: 1.2;
+}
+
+.bar-tool-status {
+  flex-shrink: 0;
+  font-size: 10.5px;
   color: #4ade80;
 }
 
-.trace-item.error {
-  color: #f87171;
+.bar-mono {
+  font-family: Consolas, 'JetBrains Mono', monospace;
+}
+
+/* 异常：红色条 */
+.error-bar {
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(248, 113, 113, 0.45);
+  color: #fca5a5;
+  cursor: default;
+}
+
+.error-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 点击绿条后内联展开的参数与结果卡片（对标 ba ToolCallBlock） */
+.step-detail {
+  margin-left: 14px;
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 11.5px;
+  background: #141a16;
+  border: 1px solid rgba(34, 197, 94, 0.3);
+}
+
+.detail-label {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #6ee7b7;
+  margin-bottom: 4px;
+}
+
+.detail-label:not(:first-child) {
+  margin-top: 8px;
+}
+
+.detail-mono {
+  font-family: Consolas, 'JetBrains Mono', monospace;
+  color: #e4e4e7;
+  font-size: 11.5px;
+}
+
+.detail-pre {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: #111613;
+  color: #d4d4d8;
+  font-size: 11px;
+  font-family: Consolas, 'JetBrains Mono', monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+/* 点击白条后在对话内展开的思考详情小框（流式输出时自动滚动到底部） */
+.thinking-detail {
+  background: #fafafa;
+  border: 1px solid #d4d4d8;
+  color: #27272a;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.thinking-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 600;
+  color: #52525b;
+  margin-bottom: 5px;
+}
+
+.thinking-detail-meta {
+  font-weight: 400;
+  color: #71717a;
+}
+
+.thinking-detail-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #27272a;
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+}
+
+.tl-raw-wrap {
+  margin-top: 2px;
+}
+
+.tl-raw-summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: #71717a;
+  user-select: none;
 }
 
 .raw-json {

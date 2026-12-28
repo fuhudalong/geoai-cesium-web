@@ -20,57 +20,19 @@ const DEFAULT_CHINA_VIEW = {
 // 按后端分配的 entityId 索引前端 Cesium 实体与 GeoJSON 图层，支持精准更新与单删
 const markerRegistry = new Map<string, Cesium.Entity>()
 const geoJsonRegistry = new Map<string, Cesium.GeoJsonDataSource>()
+// 防异步加载竞态：记录全局场景代数与单实体加载版本号
+const geoJsonLoadVersion = new Map<string, number>()
+let sceneEpoch = 0
 let currentBasemapStyle: Record<string, unknown> = { theme: 'default' }
 
-/**
- * 根据环境构造底图图层组合（支持 3 种来源，按优先级自动降级）：
- * 1. 若配置了 VITE_CUSTOM_TILE_URL：走本地/内网自定义 XYZ 瓦片（全离线）
- * 2. 若配置了 VITE_TIANDITU_TK：走天地图影像 + 中文注记（标准 WGS84/CGCS2000，无坐标偏移）
- * 3. 默认免 Key 开箱即用：走国内极速直连的高德卫星影像 + 中文路网注记叠加层
- *    （注意：高德为 GCJ-02 火星坐标，学习调试极快；正式测绘项目建议切天地图或自建 WGS84 瓦片）
- */
-function buildBaseProviders(): {
+interface BasemapProviderBundle {
   base: Cesium.ImageryProvider
   labelOverlay?: Cesium.ImageryProvider
   sourceName: string
-} {
-  const customUrl = import.meta.env.VITE_CUSTOM_TILE_URL?.trim()
-  if (customUrl) {
-    return {
-      base: new Cesium.UrlTemplateImageryProvider({ url: customUrl }),
-      sourceName: '自定义离线瓦片',
-    }
-  }
+}
 
-  const tdtTk = import.meta.env.VITE_TIANDITU_TK?.trim()
-  if (tdtTk) {
-    return {
-      base: new Cesium.UrlTemplateImageryProvider({
-        url: `https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
-        subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
-        maximumLevel: 18,
-      }),
-      labelOverlay: new Cesium.UrlTemplateImageryProvider({
-        url: `https://t{s}.tianditu.gov.cn/DataServer?T=cia_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
-        subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
-        maximumLevel: 18,
-      }),
-      sourceName: '天地图影像 + 注记 (WGS84)',
-    }
-  }
-
-  // 可选：在 .env.local 配置 VITE_MAP_PROVIDER=osm 可切换为无火星偏移的 OpenStreetMap (WGS84/EPSG:3857)
-  if (import.meta.env.VITE_MAP_PROVIDER?.trim().toLowerCase() === 'osm') {
-    return {
-      base: new Cesium.OpenStreetMapImageryProvider({
-        url: 'https://tile.openstreetmap.org/',
-      }),
-      sourceName: 'OpenStreetMap (WGS84 无偏移)',
-    }
-  }
-
-  // 默认：高德卫星影像 (style=6) + 透明路网中文地名注记 (style=8)
-  // subdomains 分流到 webst01~04，利用浏览器 HTTP 多域名并发加载瓦片
+function buildAmapSatelliteProviders(): BasemapProviderBundle {
+  // submodules 分流到 webst01~04，利用浏览器 HTTP 多域名并发加载瓦片
   return {
     base: new Cesium.UrlTemplateImageryProvider({
       url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
@@ -82,15 +44,123 @@ function buildBaseProviders(): {
       subdomains: ['1', '2', '3', '4'],
       maximumLevel: 18,
     }),
-    sourceName: '高德影像 + 中文注记 (免Key直连)',
+    sourceName: '高德卫星影像 + 中文注记',
   }
+}
+
+function buildTiandituProviders(tdtTk: string): BasemapProviderBundle {
+  return {
+    base: new Cesium.UrlTemplateImageryProvider({
+      url: `https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
+      subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
+      maximumLevel: 18,
+    }),
+    labelOverlay: new Cesium.UrlTemplateImageryProvider({
+      url: `https://t{s}.tianditu.gov.cn/DataServer?T=cia_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
+      subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
+      maximumLevel: 18,
+    }),
+    sourceName: '天地图影像 + 注记 (WGS84)',
+  }
+}
+
+function buildOsmProviders(): BasemapProviderBundle {
+  return {
+    base: new Cesium.OpenStreetMapImageryProvider({
+      url: 'https://tile.openstreetmap.org/',
+    }),
+    sourceName: 'OpenStreetMap (WGS84)',
+  }
+}
+
+/**
+ * 根据环境构造默认底图图层组合（按优先级自动降级）：
+ * 1. VITE_CUSTOM_TILE_URL：本地/内网自定义 XYZ 瓦片（全离线）
+ * 2. VITE_TIANDITU_TK：天地图影像 + 中文注记（WGS84/CGCS2000，无坐标偏移）
+ * 3. VITE_MAP_PROVIDER=osm：OpenStreetMap（WGS84 无偏移）
+ * 4. 默认免 Key 开箱即用：高德卫星影像 + 中文路网注记（GCJ-02）
+ */
+function buildDefaultBaseProviders(): BasemapProviderBundle {
+  const customUrl = import.meta.env.VITE_CUSTOM_TILE_URL?.trim()
+  if (customUrl) {
+    return {
+      base: new Cesium.UrlTemplateImageryProvider({ url: customUrl }),
+      sourceName: '自定义离线瓦片',
+    }
+  }
+
+  const tdtTk = import.meta.env.VITE_TIANDITU_TK?.trim()
+  if (tdtTk) {
+    return buildTiandituProviders(tdtTk)
+  }
+
+  if (import.meta.env.VITE_MAP_PROVIDER?.trim().toLowerCase() === 'osm') {
+    return buildOsmProviders()
+  }
+
+  return buildAmapSatelliteProviders()
+}
+
+/**
+ * 统一解析底图源配置（供初始化与 switchBasemap 复用，消除重复定义）
+ */
+function resolveBasemapProviders(provider: string, customUrl = ''): BasemapProviderBundle {
+  if (provider === 'custom' && (customUrl.startsWith('http://') || customUrl.startsWith('https://'))) {
+    return {
+      base: new Cesium.UrlTemplateImageryProvider({ url: customUrl }),
+      sourceName: `自定义底图 (${customUrl})`,
+    }
+  }
+  if (provider === 'amap_road') {
+    return {
+      base: new Cesium.UrlTemplateImageryProvider({
+        url: 'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}',
+        subdomains: ['1', '2', '3', '4'],
+        maximumLevel: 18,
+      }),
+      sourceName: '高德电子街道图',
+    }
+  }
+  if (provider === 'amap_satellite') {
+    return buildAmapSatelliteProviders()
+  }
+  if (provider === 'osm') {
+    return buildOsmProviders()
+  }
+  if (provider === 'carto_dark') {
+    return {
+      base: new Cesium.UrlTemplateImageryProvider({
+        url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
+        subdomains: ['a', 'b', 'c', 'd'],
+        maximumLevel: 19,
+      }),
+      sourceName: 'CartoDB Dark Matter (WGS84)',
+    }
+  }
+  if (provider === 'arcgis_satellite') {
+    return {
+      base: new Cesium.UrlTemplateImageryProvider({
+        url: 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+        maximumLevel: 19,
+      }),
+      sourceName: 'ArcGIS World Imagery (WGS84)',
+    }
+  }
+  if (provider === 'tianditu') {
+    const tdtTk = import.meta.env.VITE_TIANDITU_TK?.trim()
+    if (tdtTk) {
+      return buildTiandituProviders(tdtTk)
+    }
+    console.warn('[GeoAI] 未配置 VITE_TIANDITU_TK，自动回退默认底图')
+  }
+  return buildDefaultBaseProviders()
 }
 
 /**
  * 1. 创建并初始化 Cesium Viewer（地球实例）
  */
 export function createMapViewer(container: HTMLElement): Cesium.Viewer {
-  const { base, labelOverlay, sourceName } = buildBaseProviders()
+  const { base, labelOverlay, sourceName } = buildDefaultBaseProviders()
   console.log(`[GeoAI] 当前底图源: ${sourceName}`)
 
   const viewer = new Cesium.Viewer(container, {
@@ -189,49 +259,65 @@ export function addMarker(
 
 /**
  * 3b. 渲染标准 RFC 7946 GeoJSON 矢量图形（点 / 线 / 面）
+ * 返回 Promise 以便 executeMapActions 顺序等待，同时通过 epoch / version 防止清空或删除后的竞态回写。
  */
-export function addGeoJson(
+export async function addGeoJson(
   viewer: Cesium.Viewer,
   geojson: Record<string, unknown>,
   label?: string | null,
   colorName = 'cyan',
   entityId?: string | null,
-) {
+): Promise<void> {
   const safeColor = Cesium.Color.fromCssColorString(colorName) ?? Cesium.Color.CYAN
+  const epochAtStart = sceneEpoch
+  let loadVersion = 0
 
-  if (entityId && geoJsonRegistry.has(entityId)) {
-    const oldDs = geoJsonRegistry.get(entityId)!
-    viewer.dataSources.remove(oldDs, true)
-    geoJsonRegistry.delete(entityId)
+  if (entityId) {
+    loadVersion = (geoJsonLoadVersion.get(entityId) ?? 0) + 1
+    geoJsonLoadVersion.set(entityId, loadVersion)
+    if (geoJsonRegistry.has(entityId)) {
+      const oldDs = geoJsonRegistry.get(entityId)!
+      viewer.dataSources.remove(oldDs, true)
+      geoJsonRegistry.delete(entityId)
+    }
   }
 
-  void Cesium.GeoJsonDataSource.load(geojson, {
-    stroke: safeColor,
-    fill: safeColor.withAlpha(0.35),
-    strokeWidth: 4,
-    markerColor: safeColor,
-    clampToGround: false,
-  })
-    .then((dataSource) => {
-      dataSource.name = label ?? 'GeoJSON 图层'
-      for (const entity of dataSource.entities.values) {
-        if (entity.polyline) {
-          entity.polyline.width = new Cesium.ConstantProperty(4)
-          entity.polyline.material = new Cesium.ColorMaterialProperty(safeColor)
-        }
-        if (entity.polygon) {
-          entity.polygon.material = new Cesium.ColorMaterialProperty(safeColor.withAlpha(0.35))
-          entity.polygon.outlineColor = new Cesium.ConstantProperty(safeColor)
-        }
-      }
-      if (entityId) {
-        geoJsonRegistry.set(entityId, dataSource)
-      }
-      return viewer.dataSources.add(dataSource)
+  try {
+    const dataSource = await Cesium.GeoJsonDataSource.load(geojson, {
+      stroke: safeColor,
+      fill: safeColor.withAlpha(0.35),
+      strokeWidth: 4,
+      markerColor: safeColor,
+      clampToGround: false,
     })
-    .catch((err) => {
-      console.error('[GeoAI] GeoJSON 加载失败:', err)
-    })
+
+    // 若加载期间发生过清屏、销毁或同 ID 被更新/删除，直接丢弃过期结果
+    if (
+      viewer.isDestroyed() ||
+      sceneEpoch !== epochAtStart ||
+      (entityId && geoJsonLoadVersion.get(entityId) !== loadVersion)
+    ) {
+      return
+    }
+
+    dataSource.name = label ?? 'GeoJSON 图层'
+    for (const entity of dataSource.entities.values) {
+      if (entity.polyline) {
+        entity.polyline.width = new Cesium.ConstantProperty(4)
+        entity.polyline.material = new Cesium.ColorMaterialProperty(safeColor)
+      }
+      if (entity.polygon) {
+        entity.polygon.material = new Cesium.ColorMaterialProperty(safeColor.withAlpha(0.35))
+        entity.polygon.outlineColor = new Cesium.ConstantProperty(safeColor)
+      }
+    }
+    if (entityId) {
+      geoJsonRegistry.set(entityId, dataSource)
+    }
+    await viewer.dataSources.add(dataSource)
+  } catch (err) {
+    console.error('[GeoAI] GeoJSON 加载失败:', err)
+  }
 }
 
 /**
@@ -279,6 +365,9 @@ export function updateEntity(
  * 3d. 按 entityId 精准删除单个实体
  */
 export function removeEntity(viewer: Cesium.Viewer, entityId: string) {
+  // 使正在途中的同 ID GeoJSON 异步加载失效
+  geoJsonLoadVersion.set(entityId, (geoJsonLoadVersion.get(entityId) ?? 0) + 1)
+
   const marker = markerRegistry.get(entityId)
   if (marker) {
     viewer.entities.remove(marker)
@@ -296,10 +385,42 @@ export function removeEntity(viewer: Cesium.Viewer, entityId: string) {
  * 4. 清空所有标注与 GeoJSON 图层
  */
 export function clearMarkers(viewer: Cesium.Viewer) {
+  sceneEpoch += 1
   viewer.entities.removeAll()
   viewer.dataSources.removeAll(true)
   markerRegistry.clear()
   geoJsonRegistry.clear()
+  geoJsonLoadVersion.clear()
+}
+
+/**
+ * 4b. 完整复位场景（新建会话或切换会话前调用：清标绘 + 复位底图/滤镜/光照/视角）
+ */
+export function resetScene(viewer: Cesium.Viewer, animate = true) {
+  clearMarkers(viewer)
+  currentBasemapStyle = { theme: 'default' }
+  switchBasemap(viewer, { provider: 'default' })
+  setEnvironment(viewer, {
+    timeOfDay: 'noon',
+    enableLighting: false,
+    enableFog: true,
+    skyAtmosphere: true,
+  })
+  resetView(viewer, animate)
+}
+
+/**
+ * 4c. 销毁 Cesium Viewer 并清理模块级缓存，防止热重载或卸载后残留旧句柄
+ */
+export function destroyMapViewer(viewer: Cesium.Viewer | null) {
+  sceneEpoch += 1
+  markerRegistry.clear()
+  geoJsonRegistry.clear()
+  geoJsonLoadVersion.clear()
+  currentBasemapStyle = { theme: 'default' }
+  if (viewer && !viewer.isDestroyed()) {
+    viewer.destroy()
+  }
 }
 
 /**
@@ -332,78 +453,7 @@ const BASEMAP_PRESETS: Record<
 export function switchBasemap(viewer: Cesium.Viewer, spec: Record<string, unknown>) {
   const provider = typeof spec.provider === 'string' ? spec.provider.trim().toLowerCase() : 'default'
   const customUrl = typeof spec.customUrl === 'string' ? spec.customUrl.trim() : ''
-
-  let base: Cesium.ImageryProvider
-  let labelOverlay: Cesium.ImageryProvider | undefined
-  let sourceName: string
-
-  if (provider === 'custom' && (customUrl.startsWith('http://') || customUrl.startsWith('https://'))) {
-    base = new Cesium.UrlTemplateImageryProvider({ url: customUrl })
-    sourceName = `自定义底图 (${customUrl})`
-  } else if (provider === 'amap_road') {
-    base = new Cesium.UrlTemplateImageryProvider({
-      url: 'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}',
-      subdomains: ['1', '2', '3', '4'],
-      maximumLevel: 18,
-    })
-    sourceName = '高德电子街道图'
-  } else if (provider === 'amap_satellite') {
-    base = new Cesium.UrlTemplateImageryProvider({
-      url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
-      subdomains: ['1', '2', '3', '4'],
-      maximumLevel: 18,
-    })
-    labelOverlay = new Cesium.UrlTemplateImageryProvider({
-      url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}',
-      subdomains: ['1', '2', '3', '4'],
-      maximumLevel: 18,
-    })
-    sourceName = '高德卫星影像 + 中文注记'
-  } else if (provider === 'osm') {
-    base = new Cesium.OpenStreetMapImageryProvider({
-      url: 'https://tile.openstreetmap.org/',
-    })
-    sourceName = 'OpenStreetMap (WGS84)'
-  } else if (provider === 'carto_dark') {
-    base = new Cesium.UrlTemplateImageryProvider({
-      url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
-      subdomains: ['a', 'b', 'c', 'd'],
-      maximumLevel: 19,
-    })
-    sourceName = 'CartoDB Dark Matter (WGS84)'
-  } else if (provider === 'arcgis_satellite') {
-    base = new Cesium.UrlTemplateImageryProvider({
-      url: 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-      maximumLevel: 19,
-    })
-    sourceName = 'ArcGIS World Imagery (WGS84)'
-  } else if (provider === 'tianditu') {
-    const tdtTk = import.meta.env.VITE_TIANDITU_TK?.trim()
-    if (tdtTk) {
-      base = new Cesium.UrlTemplateImageryProvider({
-        url: `https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
-        subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
-        maximumLevel: 18,
-      })
-      labelOverlay = new Cesium.UrlTemplateImageryProvider({
-        url: `https://t{s}.tianditu.gov.cn/DataServer?T=cia_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
-        subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
-        maximumLevel: 18,
-      })
-      sourceName = '天地图影像 + 注记 (WGS84)'
-    } else {
-      console.warn('[GeoAI] 未配置 VITE_TIANDITU_TK，自动回退默认底图')
-      const fallback = buildBaseProviders()
-      base = fallback.base
-      labelOverlay = fallback.labelOverlay
-      sourceName = fallback.sourceName
-    }
-  } else {
-    const def = buildBaseProviders()
-    base = def.base
-    labelOverlay = def.labelOverlay
-    sourceName = def.sourceName
-  }
+  const { base, labelOverlay, sourceName } = resolveBasemapProviders(provider, customUrl)
 
   viewer.imageryLayers.removeAll(true)
   viewer.imageryLayers.addImageryProvider(base)
@@ -471,7 +521,7 @@ export function setEnvironment(viewer: Cesium.Viewer, env: Record<string, unknow
 /**
  * 6. 统一调度器：把后端 Spring AI 返回的 MapAction JSON 执行成真实地图动作
  */
-export function executeMapAction(viewer: Cesium.Viewer, action: MapAction) {
+export async function executeMapAction(viewer: Cesium.Viewer, action: MapAction): Promise<void> {
   console.log('[GeoAI] 执行地图指令:', action)
 
   switch (action.action) {
@@ -506,7 +556,7 @@ export function executeMapAction(viewer: Cesium.Viewer, action: MapAction) {
 
     case 'ADD_GEOJSON':
       if (action.geojson) {
-        addGeoJson(viewer, action.geojson, action.label, action.color ?? 'cyan', action.entityId)
+        await addGeoJson(viewer, action.geojson, action.label, action.color ?? 'cyan', action.entityId)
       }
       break
 
@@ -554,10 +604,11 @@ export function executeMapAction(viewer: Cesium.Viewer, action: MapAction) {
 }
 
 /**
- * 7. 按顺序执行多工具 Agent 返回的动作指令队列
+ * 7. 按顺序执行多工具 Agent 返回的动作指令队列（严格串行，防止异步 GeoJSON 竞态）
  */
-export function executeMapActions(viewer: Cesium.Viewer, actions: MapAction[]) {
+export async function executeMapActions(viewer: Cesium.Viewer, actions: MapAction[]): Promise<void> {
   for (const action of actions) {
-    executeMapAction(viewer, action)
+    if (viewer.isDestroyed()) return
+    await executeMapAction(viewer, action)
   }
 }

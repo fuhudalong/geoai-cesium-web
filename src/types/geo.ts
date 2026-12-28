@@ -131,6 +131,7 @@ export interface ModelProbeResult {
 export interface ChatItem {
   role: 'user' | 'ai'
   text: string
+  isWelcome?: boolean
   seq?: number | null
   rawActions?: MapAction[]
   agentSteps?: AgentEvent[]

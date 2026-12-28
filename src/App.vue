@@ -14,7 +14,9 @@ import {
 import {
   clearMarkers,
   createMapViewer,
+  destroyMapViewer,
   executeMapActions,
+  resetScene,
   resetView,
 } from './map/cesiumViewer'
 import ChatPane from './components/ChatPane.vue'
@@ -36,6 +38,7 @@ let activeAbortController: AbortController | null = null
 
 const WELCOME_MSG: ChatItem = {
   role: 'ai',
+  isWelcome: true,
   text: '你好！我是 **GeoAI 空间智能体**。\n\n你可以直接让我：\n- 查询任意地点精确坐标并飞过去打点\n- 连线、画多边形、计算球面距离、精准改色或单删\n- 切换内置底图（高德/OSM/Carto暗黑/天地图）或自定义 XYZ 瓦片 URL',
 }
 
@@ -48,7 +51,7 @@ const healthError = ref<string | null>(null)
 const sessions = ref<SessionView[]>([])
 const currentSessionId = ref<string>('')
 const isLoading = ref(false)
-const messages = ref<ChatItem[]>([WELCOME_MSG])
+const messages = ref<ChatItem[]>([{ ...WELCOME_MSG }])
 const models = ref<ModelEndpointView[]>([])
 
 const currentSessionTitle = computed(() => {
@@ -71,12 +74,12 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   activeAbortController?.abort()
   activeAbortController = null
-  viewer?.destroy()
+  destroyMapViewer(viewer)
   viewer = null
 })
 
 function buildMessagesFromHistory(events: HistoryEventView[]): ChatItem[] {
-  if (!events.length) return [WELCOME_MSG]
+  if (!events.length) return [{ ...WELCOME_MSG }]
   const list: ChatItem[] = []
   let pendingSteps: ChatItem['agentSteps'] = []
   for (const ev of events) {
@@ -132,14 +135,15 @@ function buildMessagesFromHistory(events: HistoryEventView[]): ChatItem[] {
       pendingSteps = []
     }
   }
-  return list.length ? list : [WELCOME_MSG]
+  return list.length ? list : [{ ...WELCOME_MSG }]
 }
 
 function applySessionDetail(detail: SessionDetailView) {
   currentSessionId.value = detail.session.sessionId
   messages.value = buildMessagesFromHistory(detail.events)
   if (viewer) {
-    executeMapActions(viewer, detail.replayActions)
+    resetScene(viewer, false)
+    void executeMapActions(viewer, detail.replayActions)
   }
 }
 
@@ -153,10 +157,9 @@ function generateSessionId(): string {
 
 function enterDraftSession() {
   currentSessionId.value = ''
-  messages.value = [WELCOME_MSG]
+  messages.value = [{ ...WELCOME_MSG }]
   if (viewer) {
-    clearMarkers(viewer)
-    resetView(viewer)
+    resetScene(viewer)
   }
 }
 
@@ -251,7 +254,7 @@ function handleCancelStream() {
 async function handleSend(text: string) {
   if (!text || isLoading.value) return
 
-  if (messages.value.length === 1 && messages.value[0] === WELCOME_MSG) {
+  if (messages.value.length === 1 && messages.value[0].isWelcome) {
     messages.value = []
   }
 
@@ -312,7 +315,7 @@ async function handleSend(text: string) {
         if (ev.type === 'tool_result' && ev.actions && ev.actions.length > 0) {
           reactiveMsg.rawActions!.push(...ev.actions)
           if (viewer) {
-            executeMapActions(viewer, ev.actions)
+            void executeMapActions(viewer, ev.actions)
           }
         } else if (ev.type === 'final') {
           reactiveMsg.text = ev.reply ?? reactiveMsg.text
@@ -385,14 +388,22 @@ function handleReset() {
               @click="handleSelectSession(s.sessionId)"
             >
               <span class="session-title" :title="s.title">{{ s.title }}</span>
-              <button
-                class="session-del"
-                title="删除会话"
-                :disabled="isLoading"
-                @click.stop="handleDeleteSession(s.sessionId)"
+              <a-popconfirm
+                title="确定删除该历史对话？"
+                ok-text="删除"
+                cancel-text="取消"
+                placement="right"
+                @confirm="handleDeleteSession(s.sessionId)"
               >
-                ×
-              </button>
+                <button
+                  class="session-del"
+                  title="删除会话"
+                  :disabled="isLoading"
+                  @click.stop
+                >
+                  ×
+                </button>
+              </a-popconfirm>
             </div>
           </div>
 
@@ -411,6 +422,35 @@ function handleReset() {
             </div>
           </div>
         </template>
+
+        <div v-else class="sidebar-mini">
+          <a-button
+            size="small"
+            type="text"
+            title="新建对话"
+            :disabled="isLoading"
+            @click="handleCreateSession"
+          >
+            ＋
+          </a-button>
+          <div class="sidebar-mini-bottom">
+            <a-button
+              size="small"
+              :type="centerView === 'models' ? 'primary' : 'text'"
+              title="模型配置"
+              @click="toggleModelsView"
+            >
+              ⚙
+            </a-button>
+            <div
+              class="mini-status"
+              :title="health ? `已连接：${activeSmartModel}（点击刷新）` : `${healthError ?? '未连接'}（点击刷新）`"
+              @click="refreshHealth"
+            >
+              <span class="dot" :class="health ? 'ok' : 'err'"></span>
+            </div>
+          </div>
+        </div>
       </aside>
 
       <!-- 2. 中间栏：Ant Design X Vue 对话面板 / 模型路由配置面板 -->
@@ -550,6 +590,27 @@ function handleReset() {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.sidebar-mini {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0 12px;
+}
+
+.sidebar-mini-bottom {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.mini-status {
+  padding: 4px;
+  cursor: pointer;
 }
 
 .footer-status {
