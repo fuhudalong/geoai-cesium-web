@@ -1,5 +1,6 @@
 import * as Cesium from 'cesium'
 import type { MapAction } from '../types/geo'
+import { buildMilitarySymbolDataUrl } from './militarySymbols'
 
 /**
  * GIS 前端最核心的架构习惯：把 Cesium 代码和 Vue 页面彻底隔离开！
@@ -307,15 +308,80 @@ export async function addGeoJson(
     }
 
     dataSource.name = label ?? 'GeoJSON 图层'
+    const props = (geojson.properties ?? {}) as Record<string, unknown>
+    const tacticalType = typeof props.tacticalType === 'string' ? props.tacticalType : ''
+    const isDashed = props.dashed === true
+
     for (const entity of dataSource.entities.values) {
+      // 1. 军标部队/设施点：用高清 SVG Billboard 军标框 + 番号标签渲染
+      if (tacticalType === 'MILITARY_UNIT' && entity.position) {
+        const unitType = typeof props.unitType === 'string' ? props.unitType : 'infantry'
+        const faction = typeof props.faction === 'string' ? props.faction : 'red'
+        entity.billboard = new Cesium.BillboardGraphics({
+          image: buildMilitarySymbolDataUrl(unitType, faction),
+          width: 44,
+          height: 34,
+          verticalOrigin: Cesium.VerticalOrigin.CENTER,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        })
+        entity.label = new Cesium.LabelGraphics({
+          text: label ?? (typeof props.name === 'string' ? props.name : '部队'),
+          font: 'bold 13px sans-serif',
+          fillColor: Cesium.Color.WHITE,
+          outlineColor: Cesium.Color.BLACK,
+          outlineWidth: 3,
+          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+          verticalOrigin: Cesium.VerticalOrigin.TOP,
+          pixelOffset: new Cesium.Cartesian2(0, 20),
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        })
+      }
+
+      // 2. 折线 / 防线（防线使用醒目虚线材质）
       if (entity.polyline) {
-        entity.polyline.width = new Cesium.ConstantProperty(4)
-        entity.polyline.material = new Cesium.ColorMaterialProperty(safeColor)
+        entity.polyline.width = new Cesium.ConstantProperty(isDashed ? 5 : 4)
+        entity.polyline.material = isDashed
+          ? new Cesium.PolylineDashMaterialProperty({
+              color: safeColor,
+              dashLength: 18,
+            })
+          : new Cesium.ColorMaterialProperty(safeColor)
       }
+
+      // 3. 多边形 / 进攻箭头 / 集结区 / 合围圈
       if (entity.polygon) {
-        entity.polygon.material = new Cesium.ColorMaterialProperty(safeColor.withAlpha(0.35))
+        const alpha = tacticalType === 'ATTACK_ARROW' ? 0.5 : 0.28
+        entity.polygon.material = new Cesium.ColorMaterialProperty(safeColor.withAlpha(alpha))
+        entity.polygon.outline = new Cesium.ConstantProperty(true)
         entity.polygon.outlineColor = new Cesium.ConstantProperty(safeColor)
+        entity.polygon.outlineWidth = new Cesium.ConstantProperty(2)
       }
+    }
+
+    // 4. 为进攻箭头 / 防线 / 集结区在中心点追加悬浮战术标签，便于态势一目了然
+    const labelPos = Array.isArray(props.labelPos) ? props.labelPos : null
+    if (
+      tacticalType &&
+      tacticalType !== 'MILITARY_UNIT' &&
+      labelPos &&
+      labelPos.length >= 2 &&
+      typeof labelPos[0] === 'number' &&
+      typeof labelPos[1] === 'number' &&
+      label
+    ) {
+      dataSource.entities.add({
+        position: Cesium.Cartesian3.fromDegrees(labelPos[0], labelPos[1]),
+        label: {
+          text: label,
+          font: 'bold 13px sans-serif',
+          fillColor: Cesium.Color.WHITE,
+          outlineColor: Cesium.Color.BLACK,
+          outlineWidth: 3,
+          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+          verticalOrigin: Cesium.VerticalOrigin.CENTER,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      })
     }
     if (entityId) {
       geoJsonRegistry.set(entityId, dataSource)
