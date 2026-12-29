@@ -9,6 +9,7 @@ import type {
   ModelEndpointUpsertRequest,
   ModelEndpointView,
   ModelProbeResult,
+  ScenePatch,
   SessionDetailView,
   SessionView,
   ThinkingLevel,
@@ -234,6 +235,26 @@ export async function deleteSessionApi(sessionId: string): Promise<void> {
   })
   if (!response.ok) {
     throw new Error(`删除会话失败 (${response.status})`)
+  }
+}
+
+/**
+ * 4b. 将用户在地图图层面板上的手动操作（显隐、透明度、删层、清屏）同步为 SCENE_PATCH 落库，
+ * 保证 F5 刷新重放与大模型下一轮看到的 SceneState 始终一致。
+ */
+export async function submitUiScenePatch(sessionId: string, patch: ScenePatch): Promise<void> {
+  if (!sessionId) return
+  try {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/scene-patch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    })
+    if (!response.ok) {
+      console.warn(`[GeoAI] 同步图层手动变更失败 (${response.status})`)
+    }
+  } catch (err) {
+    console.warn('[GeoAI] 同步图层手动变更异常:', err)
   }
 }
 

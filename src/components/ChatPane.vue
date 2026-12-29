@@ -98,10 +98,13 @@ function handleModelMenuClick(info: { key: string | number }) {
 }
 
 const QUICK_PROMPTS = [
+  {
+    label: '⚔️ 红蓝分层推演',
+    text: '创建红方进攻层 layer-red 和蓝方防线层 layer-blue，在长江南京段标注红方第7兵团与渡江进攻箭头、蓝方南岸防线与守军，拉到合适视角',
+  },
   { label: '🌃 暗黑故宫', text: '把底图换成 Carto 暗黑底图，查一下北京故宫坐标并飞过去打个青色标注' },
   { label: '📐 京沪测距', text: '标出北京故宫和上海东方明珠，连一条青色线，算一下直线距离，拉远看清全貌' },
   { label: '🗺️ 电子路网', text: '把底图切换为高德电子街道图，并飞到杭州西湖' },
-  { label: '🏔️ 地形瓦片', text: '把底图切换为自定义瓦片 https://a.tile.opentopomap.org/{z}/{x}/{y}.png' },
 ]
 
 const md = new MarkdownIt({
@@ -606,15 +609,15 @@ watch(
                   </div>
                 </template>
 
-                <!-- 地图原始动作 JSON（可选展开） -->
+                <!-- 场景变更 Patch JSON（可选展开） -->
                 <details
-                  v-if="entry.item.rawActions && entry.item.rawActions.length > 0"
+                  v-if="entry.item.rawPatches && entry.item.rawPatches.length > 0"
                   class="tl-raw-wrap"
                 >
                   <summary class="tl-raw-summary">
-                    查看地图指令 JSON（{{ entry.item.rawActions.length }} 条）
+                    查看场景变更 Patch JSON（{{ entry.item.rawPatches.length }} 条）
                   </summary>
-                  <pre class="raw-json">{{ JSON.stringify(entry.item.rawActions, null, 2) }}</pre>
+                  <pre class="raw-json">{{ JSON.stringify(entry.item.rawPatches, null, 2) }}</pre>
                 </details>
               </div>
             </div>

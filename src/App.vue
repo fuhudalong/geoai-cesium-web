@@ -12,19 +12,23 @@ import {
   rollbackSession,
   streamGeoAgent,
   submitClientToolResult,
+  submitUiScenePatch,
 } from './api/geoApi'
 import {
+  applyScenePatch,
+  applyScenePatches,
   captureMapScreenshot,
-  clearMarkers,
   createMapViewer,
   destroyMapViewer,
-  executeMapActions,
   getLiveCameraInfo,
   resetScene,
   resetView,
+  subscribeSceneNodes,
+  syncSceneNodes,
 } from './map/cesiumViewer'
 import ChatPane from './components/ChatPane.vue'
 import KnowledgeBasePane from './components/KnowledgeBasePane.vue'
+import LayerPanel from './components/LayerPanel.vue'
 import ModelConfigPane from './components/ModelConfigPane.vue'
 import type {
   AiHealthInfo,
@@ -32,6 +36,8 @@ import type {
   HistoryEventView,
   KbCollectionView,
   ModelEndpointView,
+  SceneNode,
+  ScenePatch,
   SessionDetailView,
   SessionView,
   ThinkingLevel,
@@ -42,14 +48,16 @@ import type {
  */
 let viewer: Cesium.Viewer | null = null
 let activeAbortController: AbortController | null = null
+let unsubscribeSceneNodes: (() => void) | null = null
 
 const WELCOME_MSG: ChatItem = {
   role: 'ai',
   isWelcome: true,
-  text: '你好！我是 **GeoAI 空间智能体**。\n\n你可以直接让我：\n- 查询任意地点精确坐标并飞过去打点\n- 连线、画多边形、计算球面距离、精准改色或单删\n- 切换内置底图（高德/OSM/Carto暗黑/天地图）或自定义 XYZ 瓦片 URL',
+  text: '你好！我是 **GeoAI 空间智能体**。\n\n你可以直接让我：\n- 查询任意地点精确坐标并飞过去打点\n- 按图层（如红方/蓝方/地标层）分组标绘点线面、军事态势军标，并随时显隐或调透明度\n- 切换内置底图（高德/OSM/Carto暗黑/天地图）或自定义 XYZ 瓦片 URL',
 }
 
 const mapContainerRef = ref<HTMLElement | null>(null)
+const sceneNodes = ref<SceneNode[]>([])
 const sidebarCollapsed = ref(false)
 const centerView = ref<'chat' | 'models' | 'kb'>('chat')
 
@@ -125,6 +133,9 @@ function syncSelectedModel(list: ModelEndpointView[], preferredId?: string) {
 }
 
 onMounted(async () => {
+  unsubscribeSceneNodes = subscribeSceneNodes((nodes) => {
+    sceneNodes.value = nodes
+  })
   if (mapContainerRef.value) {
     viewer = createMapViewer(mapContainerRef.value)
   }
@@ -134,6 +145,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   activeAbortController?.abort()
   activeAbortController = null
+  unsubscribeSceneNodes?.()
+  unsubscribeSceneNodes = null
   destroyMapViewer(viewer)
   viewer = null
 })
@@ -157,7 +170,7 @@ function buildMessagesFromHistory(events: HistoryEventView[]): ChatItem[] {
         result: ev.content ?? '',
         durationMs: typeof ev.payload?.durationMs === 'number' ? ev.payload.durationMs : null,
         reply: null,
-        actions: null,
+        patches: null,
       })
     } else if (ev.eventType === 'TOOL_CALL') {
       pendingSteps.push({
@@ -170,7 +183,7 @@ function buildMessagesFromHistory(events: HistoryEventView[]): ChatItem[] {
         result: null,
         durationMs: null,
         reply: null,
-        actions: null,
+        patches: null,
       })
     } else if (ev.eventType === 'TOOL_RESULT') {
       pendingSteps.push({
@@ -183,7 +196,7 @@ function buildMessagesFromHistory(events: HistoryEventView[]): ChatItem[] {
         result: ev.content ?? '',
         durationMs: typeof ev.payload?.durationMs === 'number' ? ev.payload.durationMs : null,
         reply: null,
-        actions: null,
+        patches: null,
       })
     } else if (ev.eventType === 'FINAL') {
       list.push({
@@ -202,8 +215,7 @@ function applySessionDetail(detail: SessionDetailView) {
   currentSessionId.value = detail.session.sessionId
   messages.value = buildMessagesFromHistory(detail.events)
   if (viewer) {
-    resetScene(viewer, false)
-    void executeMapActions(viewer, detail.replayActions)
+    syncSceneNodes(viewer, detail.sceneNodes ?? [], false)
   }
 }
 
@@ -340,7 +352,7 @@ async function handleSend(text: string) {
   messages.value.push({ role: 'user', text })
   isLoading.value = true
 
-  const aiMsg: ChatItem = { role: 'ai', text: '', agentSteps: [], rawActions: [] }
+  const aiMsg: ChatItem = { role: 'ai', text: '', agentSteps: [], rawPatches: [] }
   messages.value.push(aiMsg)
   const reactiveMsg = messages.value[messages.value.length - 1]
 
@@ -410,10 +422,10 @@ async function handleSend(text: string) {
         }
 
         reactiveMsg.agentSteps!.push(ev)
-        if (ev.type === 'tool_result' && ev.actions && ev.actions.length > 0) {
-          reactiveMsg.rawActions!.push(...ev.actions)
+        if (ev.type === 'tool_result' && ev.patches && ev.patches.length > 0) {
+          reactiveMsg.rawPatches!.push(...ev.patches)
           if (viewer) {
-            void executeMapActions(viewer, ev.actions)
+            applyScenePatches(viewer, ev.patches)
           }
         } else if (ev.type === 'final') {
           reactiveMsg.text = ev.reply ?? reactiveMsg.text
@@ -499,8 +511,19 @@ async function handleClientToolRequest(
   await submitClientToolResult(sessionId, runId, callId, JSON.stringify(payload))
 }
 
+function handleLayerPreview(patch: ScenePatch) {
+  if (viewer) applyScenePatch(viewer, patch)
+}
+
+function handleLayerCommit(patch: ScenePatch) {
+  if (viewer) applyScenePatch(viewer, patch)
+  if (currentSessionId.value) {
+    void submitUiScenePatch(currentSessionId.value, patch)
+  }
+}
+
 function handleClear() {
-  if (viewer) clearMarkers(viewer)
+  handleLayerCommit({ op: 'CLEAR' })
 }
 
 function handleReset() {
@@ -661,8 +684,15 @@ function handleReset() {
         />
       </section>
 
-      <!-- 3. 右侧：干净无遮挡的 Cesium 三维地球 -->
-      <main ref="mapContainerRef" class="map-pane"></main>
+      <!-- 3. 右侧：干净无遮挡的 Cesium 三维地球 + 浮动 GIS 图层管理面板 -->
+      <main class="map-pane">
+        <div ref="mapContainerRef" class="cesium-host"></div>
+        <LayerPanel
+          :nodes="sceneNodes"
+          @preview="handleLayerPreview"
+          @commit="handleLayerCommit"
+        />
+      </main>
     </div>
   </a-config-provider>
 </template>
@@ -846,8 +876,14 @@ function handleReset() {
 }
 
 .map-pane {
+  position: relative;
   flex: 1;
   min-width: 0;
+  height: 100%;
+}
+
+.cesium-host {
+  width: 100%;
   height: 100%;
 }
 </style>

@@ -1,28 +1,34 @@
 /**
  * 前端类型定义：和后端 Spring Boot 的接口返回字段一一对应。
  */
-export type MapActionType =
-  | 'FLY_TO'
-  | 'ADD_MARKER'
-  | 'ADD_GEOJSON'
-  | 'UPDATE_ENTITY'
-  | 'REMOVE_ENTITY'
-  | 'SWITCH_BASEMAP'
-  | 'UPDATE_STYLE'
-  | 'SET_ENVIRONMENT'
-  | 'CLEAR_MARKERS'
-  | 'RESET_VIEW'
+export type ScenePatchOp = 'UPSERT' | 'PATCH' | 'REMOVE' | 'CLEAR'
 
-export interface MapAction {
-  action: MapActionType
-  entityId?: string | null
-  lng: number | null
-  lat: number | null
-  height: number | null
-  label: string | null
-  color: string | null
-  geojson?: Record<string, unknown> | null
-  style?: Record<string, unknown> | null
+/**
+ * 三维地球统一场景节点（对应后端 SceneNode.java）
+ * - 系统槽位（id 以 "$" 开头）：$basemap / $basemap_filter / $environment / $camera
+ * - 图层容器（kind 以 "layer." 开头）：layer.vector 等
+ * - 地图要素（kind 如 geo.marker / geo.line / geo.polygon / military.arrow / military.zone / military.unit）
+ */
+export interface SceneNode {
+  id: string
+  kind: string
+  layerId?: string | null
+  name: string
+  summary?: string | null
+  spec: Record<string, unknown>
+}
+
+/**
+ * 4 原语场景增量补丁（对应后端 ScenePatch.java，彻底取代旧 MapAction）
+ */
+export interface ScenePatch {
+  op: ScenePatchOp
+  id?: string | null
+  kind?: string | null
+  layerId?: string | null
+  name?: string | null
+  summary?: string | null
+  spec?: Record<string, unknown> | null
 }
 
 /**
@@ -50,7 +56,7 @@ export interface AgentEvent {
   result: string | null
   durationMs: number | null
   reply: string | null
-  actions: MapAction[] | null
+  patches?: ScenePatch[] | null
   /** 发射该事件的智能体角色名（main 或子智能体名如 vision-inspector） */
   agent?: string | null
 }
@@ -75,7 +81,7 @@ export interface HistoryEventView {
 export interface SessionDetailView {
   session: SessionView
   events: HistoryEventView[]
-  replayActions: MapAction[]
+  sceneNodes: SceneNode[]
 }
 
 export interface AiHealthInfo {
@@ -143,7 +149,7 @@ export interface ChatItem {
   text: string
   isWelcome?: boolean
   seq?: number | null
-  rawActions?: MapAction[]
+  rawPatches?: ScenePatch[]
   agentSteps?: AgentEvent[]
   planSteps?: PlanStep[]
 }

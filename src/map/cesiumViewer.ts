@@ -1,15 +1,19 @@
 import * as Cesium from 'cesium'
-import type { MapAction } from '../types/geo'
-import { buildMilitarySymbolDataUrl } from './militarySymbols'
+import type { SceneNode, ScenePatch } from '../types/geo'
+import { BASEMAP_PRESETS, buildDefaultBaseProviders, resolveBasemapProviders } from './basemapProviders'
+import { renderFeatureNode } from './sceneRenderers'
 
 /**
- * GIS 前端最核心的架构习惯：把 Cesium 代码和 Vue 页面彻底隔离开！
+ * 三维地球声明式场景渲染引擎（与 Vue 彻底隔离，严禁将 Cesium.Viewer 放入 ref()/reactive()）。
  *
- * 为什么？
- * 1. Cesium Viewer 是一个重量级 WebGL 对象，千万不要放进 Vue 的 ref()/reactive() 里深度监听，
- *    否则会严重卡顿甚至报错。
- * 2. 所有地图动作（飞行、打点、清空、复位）都收敛在这个文件里，以后换 OpenLayers / Mapbox
- *    或者页面改版，逻辑都不用搅在一起。
+ * <h3>核心职责</h3>
+ * <ol>
+ *   <li>维护与后端 {@code SceneState} 同构的 {@code sceneNodes} 内存镜像；</li>
+ *   <li>每个 {@code layer.vector} 节点 1:1 映射一个 Cesium {@code CustomDataSource}，
+ *       实现原生图层显隐、透明度与级联删除；</li>
+ *   <li>仅暴露 4 原语入口 {@link applyScenePatch}/{@link applyScenePatches} 与声明式存档同步 {@link syncSceneNodes}；</li>
+ *   <li>通过 {@link subscribeSceneNodes} 向 Vue 的 {@code LayerPanel} 推送不可变节点快照，不泄漏 WebGL 对象。</li>
+ * </ol>
  */
 
 const DEFAULT_CHINA_VIEW = {
@@ -18,161 +22,52 @@ const DEFAULT_CHINA_VIEW = {
   height: 4_500_000,
 }
 
-// 按后端分配的 entityId 索引前端 Cesium 实体与 GeoJSON 图层，支持精准更新与单删
-const markerRegistry = new Map<string, Cesium.Entity>()
-const geoJsonRegistry = new Map<string, Cesium.GeoJsonDataSource>()
-// 防异步加载竞态：记录全局场景代数与单实体加载版本号
-const geoJsonLoadVersion = new Map<string, number>()
-let sceneEpoch = 0
+const DEFAULT_LAYER_ID = 'layer-default'
+const MILITARY_LAYER_ID = 'layer-military'
+
+type SceneNodesListener = (nodes: SceneNode[]) => void
+
+const sceneNodes = new Map<string, SceneNode>()
+const vectorLayerSources = new Map<string, Cesium.CustomDataSource>()
+const sceneListeners = new Set<SceneNodesListener>()
 let currentBasemapStyle: Record<string, unknown> = { theme: 'default' }
 
-interface BasemapProviderBundle {
-  base: Cesium.ImageryProvider
-  labelOverlay?: Cesium.ImageryProvider
-  sourceName: string
-}
-
-function buildAmapSatelliteProviders(): BasemapProviderBundle {
-  // submodules 分流到 webst01~04，利用浏览器 HTTP 多域名并发加载瓦片
-  return {
-    base: new Cesium.UrlTemplateImageryProvider({
-      url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=6&x={x}&y={y}&z={z}',
-      subdomains: ['1', '2', '3', '4'],
-      maximumLevel: 18,
-    }),
-    labelOverlay: new Cesium.UrlTemplateImageryProvider({
-      url: 'https://webst0{s}.is.autonavi.com/appmaptile?style=8&x={x}&y={y}&z={z}',
-      subdomains: ['1', '2', '3', '4'],
-      maximumLevel: 18,
-    }),
-    sourceName: '高德卫星影像 + 中文注记',
+export function subscribeSceneNodes(listener: SceneNodesListener): () => void {
+  sceneListeners.add(listener)
+  listener(getSceneNodesSnapshot())
+  return () => {
+    sceneListeners.delete(listener)
   }
 }
 
-function buildTiandituProviders(tdtTk: string): BasemapProviderBundle {
-  return {
-    base: new Cesium.UrlTemplateImageryProvider({
-      url: `https://t{s}.tianditu.gov.cn/DataServer?T=img_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
-      subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
-      maximumLevel: 18,
-    }),
-    labelOverlay: new Cesium.UrlTemplateImageryProvider({
-      url: `https://t{s}.tianditu.gov.cn/DataServer?T=cia_w&x={x}&y={y}&l={z}&tk=${tdtTk}`,
-      subdomains: ['0', '1', '2', '3', '4', '5', '6', '7'],
-      maximumLevel: 18,
-    }),
-    sourceName: '天地图影像 + 注记 (WGS84)',
+export function getSceneNodesSnapshot(): SceneNode[] {
+  return Array.from(sceneNodes.values()).map((n) => ({
+    ...n,
+    spec: deepCopyRecord(n.spec),
+  }))
+}
+
+function notifySceneListeners(): void {
+  if (sceneListeners.size === 0) return
+  const snapshot = getSceneNodesSnapshot()
+  for (const listener of sceneListeners) {
+    listener(snapshot)
   }
 }
 
-function buildOsmProviders(): BasemapProviderBundle {
-  return {
-    base: new Cesium.OpenStreetMapImageryProvider({
-      url: 'https://tile.openstreetmap.org/',
-    }),
-    sourceName: 'OpenStreetMap (WGS84)',
-  }
-}
+// ==================== 1. Viewer 生命周期 ====================
 
-/**
- * 根据环境构造默认底图图层组合（按优先级自动降级）：
- * 1. VITE_CUSTOM_TILE_URL：本地/内网自定义 XYZ 瓦片（全离线）
- * 2. VITE_TIANDITU_TK：天地图影像 + 中文注记（WGS84/CGCS2000，无坐标偏移）
- * 3. VITE_MAP_PROVIDER=osm：OpenStreetMap（WGS84 无偏移）
- * 4. 默认免 Key 开箱即用：高德卫星影像 + 中文路网注记（GCJ-02）
- */
-function buildDefaultBaseProviders(): BasemapProviderBundle {
-  const customUrl = import.meta.env.VITE_CUSTOM_TILE_URL?.trim()
-  if (customUrl) {
-    return {
-      base: new Cesium.UrlTemplateImageryProvider({ url: customUrl }),
-      sourceName: '自定义离线瓦片',
-    }
-  }
-
-  const tdtTk = import.meta.env.VITE_TIANDITU_TK?.trim()
-  if (tdtTk) {
-    return buildTiandituProviders(tdtTk)
-  }
-
-  if (import.meta.env.VITE_MAP_PROVIDER?.trim().toLowerCase() === 'osm') {
-    return buildOsmProviders()
-  }
-
-  return buildAmapSatelliteProviders()
-}
-
-/**
- * 统一解析底图源配置（供初始化与 switchBasemap 复用，消除重复定义）
- */
-function resolveBasemapProviders(provider: string, customUrl = ''): BasemapProviderBundle {
-  if (provider === 'custom' && (customUrl.startsWith('http://') || customUrl.startsWith('https://'))) {
-    return {
-      base: new Cesium.UrlTemplateImageryProvider({ url: customUrl }),
-      sourceName: `自定义底图 (${customUrl})`,
-    }
-  }
-  if (provider === 'amap_road') {
-    return {
-      base: new Cesium.UrlTemplateImageryProvider({
-        url: 'https://webrd0{s}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}',
-        subdomains: ['1', '2', '3', '4'],
-        maximumLevel: 18,
-      }),
-      sourceName: '高德电子街道图',
-    }
-  }
-  if (provider === 'amap_satellite') {
-    return buildAmapSatelliteProviders()
-  }
-  if (provider === 'osm') {
-    return buildOsmProviders()
-  }
-  if (provider === 'carto_dark') {
-    return {
-      base: new Cesium.UrlTemplateImageryProvider({
-        url: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
-        subdomains: ['a', 'b', 'c', 'd'],
-        maximumLevel: 19,
-      }),
-      sourceName: 'CartoDB Dark Matter (WGS84)',
-    }
-  }
-  if (provider === 'arcgis_satellite') {
-    return {
-      base: new Cesium.UrlTemplateImageryProvider({
-        url: 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-        maximumLevel: 19,
-      }),
-      sourceName: 'ArcGIS World Imagery (WGS84)',
-    }
-  }
-  if (provider === 'tianditu') {
-    const tdtTk = import.meta.env.VITE_TIANDITU_TK?.trim()
-    if (tdtTk) {
-      return buildTiandituProviders(tdtTk)
-    }
-    console.warn('[GeoAI] 未配置 VITE_TIANDITU_TK，自动回退默认底图')
-  }
-  return buildDefaultBaseProviders()
-}
-
-/**
- * 1. 创建并初始化 Cesium Viewer（地球实例）
- */
 export function createMapViewer(container: HTMLElement): Cesium.Viewer {
   const { base, labelOverlay, sourceName } = buildDefaultBaseProviders()
   console.log(`[GeoAI] 当前底图源: ${sourceName}`)
 
   const viewer = new Cesium.Viewer(container, {
     baseLayer: new Cesium.ImageryLayer(base),
-    // 允许通过 canvas.toDataURL 截取当前 WebGL 三维地球画面（防止截到全黑画布）
     contextOptions: {
       webgl: {
         preserveDrawingBuffer: true,
       },
     },
-    // 关闭学习阶段用不到的默认小部件，让界面和 DOM 结构更干净
     animation: false,
     timeline: false,
     baseLayerPicker: false,
@@ -185,320 +80,392 @@ export function createMapViewer(container: HTMLElement): Cesium.Viewer {
     selectionIndicator: true,
   })
 
-  // 如果有中文注记/路网透明叠加层，叠在影像底图之上
   if (labelOverlay) {
     viewer.imageryLayers.addImageryProvider(labelOverlay)
   }
 
-  // 隐藏底部版权信息栏（正式上线请按数据源要求保留合规署名）
   const creditContainer = viewer.cesiumWidget.creditContainer as HTMLElement
   creditContainer.style.display = 'none'
 
-  // 初始化时先把镜头定位到中国上空
   resetView(viewer, false)
-
   return viewer
 }
 
-/**
- * 2. 飞到指定经纬度（WGS84）
- * 记住一个关键区别：人类和后端传的是 (经度 lng, 纬度 lat, 高度 height)，
- * Cesium 内部渲染用的是笛卡尔坐标 Cartesian3，必须通过 fromDegrees 转换。
- */
-export function flyToLocation(
-  viewer: Cesium.Viewer,
-  lng: number,
-  lat: number,
-  height = 50_000,
-  animate = true,
-) {
-  viewer.camera.flyTo({
-    destination: Cesium.Cartesian3.fromDegrees(lng, lat, height),
-    duration: animate ? 1.8 : 0,
-  })
-}
-
-/**
- * 3. 在地图上添加一个点标注（Entity）
- */
-export function addMarker(
-  viewer: Cesium.Viewer,
-  lng: number,
-  lat: number,
-  label: string,
-  colorName = 'red',
-  entityId?: string | null,
-) {
-  const cssColor = Cesium.Color.fromCssColorString(colorName)
-  const safeColor = cssColor ?? Cesium.Color.RED
-
-  if (entityId && markerRegistry.has(entityId)) {
-    const old = markerRegistry.get(entityId)!
-    viewer.entities.remove(old)
-    markerRegistry.delete(entityId)
-  }
-
-  const entity = viewer.entities.add({
-    id: entityId ?? undefined,
-    position: Cesium.Cartesian3.fromDegrees(lng, lat),
-    point: {
-      pixelSize: 12,
-      color: safeColor,
-      outlineColor: Cesium.Color.WHITE,
-      outlineWidth: 2,
-    },
-    label: {
-      text: label,
-      font: '14px sans-serif',
-      fillColor: Cesium.Color.WHITE,
-      outlineColor: Cesium.Color.BLACK,
-      outlineWidth: 3,
-      style: Cesium.LabelStyle.FILL_AND_OUTLINE,
-      verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
-      pixelOffset: new Cesium.Cartesian2(0, -16),
-    },
-  })
-
-  if (entityId) {
-    markerRegistry.set(entityId, entity)
-  }
-}
-
-/**
- * 3b. 渲染标准 RFC 7946 GeoJSON 矢量图形（点 / 线 / 面）
- * 返回 Promise 以便 executeMapActions 顺序等待，同时通过 epoch / version 防止清空或删除后的竞态回写。
- */
-export async function addGeoJson(
-  viewer: Cesium.Viewer,
-  geojson: Record<string, unknown>,
-  label?: string | null,
-  colorName = 'cyan',
-  entityId?: string | null,
-): Promise<void> {
-  const safeColor = Cesium.Color.fromCssColorString(colorName) ?? Cesium.Color.CYAN
-  const epochAtStart = sceneEpoch
-  let loadVersion = 0
-
-  if (entityId) {
-    loadVersion = (geoJsonLoadVersion.get(entityId) ?? 0) + 1
-    geoJsonLoadVersion.set(entityId, loadVersion)
-    if (geoJsonRegistry.has(entityId)) {
-      const oldDs = geoJsonRegistry.get(entityId)!
-      viewer.dataSources.remove(oldDs, true)
-      geoJsonRegistry.delete(entityId)
-    }
-  }
-
-  try {
-    const dataSource = await Cesium.GeoJsonDataSource.load(geojson, {
-      stroke: safeColor,
-      fill: safeColor.withAlpha(0.35),
-      strokeWidth: 4,
-      markerColor: safeColor,
-      clampToGround: false,
-    })
-
-    // 若加载期间发生过清屏、销毁或同 ID 被更新/删除，直接丢弃过期结果
-    if (
-      viewer.isDestroyed() ||
-      sceneEpoch !== epochAtStart ||
-      (entityId && geoJsonLoadVersion.get(entityId) !== loadVersion)
-    ) {
-      return
-    }
-
-    dataSource.name = label ?? 'GeoJSON 图层'
-    const props = (geojson.properties ?? {}) as Record<string, unknown>
-    const tacticalType = typeof props.tacticalType === 'string' ? props.tacticalType : ''
-    const isDashed = props.dashed === true
-
-    for (const entity of dataSource.entities.values) {
-      // 1. 军标部队/设施点：用高清 SVG Billboard 军标框 + 番号标签渲染
-      if (tacticalType === 'MILITARY_UNIT' && entity.position) {
-        const unitType = typeof props.unitType === 'string' ? props.unitType : 'infantry'
-        const faction = typeof props.faction === 'string' ? props.faction : 'red'
-        entity.billboard = new Cesium.BillboardGraphics({
-          image: buildMilitarySymbolDataUrl(unitType, faction),
-          width: 44,
-          height: 34,
-          verticalOrigin: Cesium.VerticalOrigin.CENTER,
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        })
-        entity.label = new Cesium.LabelGraphics({
-          text: label ?? (typeof props.name === 'string' ? props.name : '部队'),
-          font: 'bold 13px sans-serif',
-          fillColor: Cesium.Color.WHITE,
-          outlineColor: Cesium.Color.BLACK,
-          outlineWidth: 3,
-          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
-          verticalOrigin: Cesium.VerticalOrigin.TOP,
-          pixelOffset: new Cesium.Cartesian2(0, 20),
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        })
-      }
-
-      // 2. 折线 / 防线（防线使用醒目虚线材质）
-      if (entity.polyline) {
-        entity.polyline.width = new Cesium.ConstantProperty(isDashed ? 5 : 4)
-        entity.polyline.material = isDashed
-          ? new Cesium.PolylineDashMaterialProperty({
-              color: safeColor,
-              dashLength: 18,
-            })
-          : new Cesium.ColorMaterialProperty(safeColor)
-      }
-
-      // 3. 多边形 / 进攻箭头 / 集结区 / 合围圈
-      if (entity.polygon) {
-        const alpha = tacticalType === 'ATTACK_ARROW' ? 0.5 : 0.28
-        entity.polygon.material = new Cesium.ColorMaterialProperty(safeColor.withAlpha(alpha))
-        entity.polygon.outline = new Cesium.ConstantProperty(true)
-        entity.polygon.outlineColor = new Cesium.ConstantProperty(safeColor)
-        entity.polygon.outlineWidth = new Cesium.ConstantProperty(2)
-      }
-    }
-
-    // 4. 为进攻箭头 / 防线 / 集结区在中心点追加悬浮战术标签，便于态势一目了然
-    const labelPos = Array.isArray(props.labelPos) ? props.labelPos : null
-    if (
-      tacticalType &&
-      tacticalType !== 'MILITARY_UNIT' &&
-      labelPos &&
-      labelPos.length >= 2 &&
-      typeof labelPos[0] === 'number' &&
-      typeof labelPos[1] === 'number' &&
-      label
-    ) {
-      dataSource.entities.add({
-        position: Cesium.Cartesian3.fromDegrees(labelPos[0], labelPos[1]),
-        label: {
-          text: label,
-          font: 'bold 13px sans-serif',
-          fillColor: Cesium.Color.WHITE,
-          outlineColor: Cesium.Color.BLACK,
-          outlineWidth: 3,
-          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
-          verticalOrigin: Cesium.VerticalOrigin.CENTER,
-          disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        },
-      })
-    }
-    if (entityId) {
-      geoJsonRegistry.set(entityId, dataSource)
-    }
-    await viewer.dataSources.add(dataSource)
-  } catch (err) {
-    console.error('[GeoAI] GeoJSON 加载失败:', err)
-  }
-}
-
-/**
- * 3c. 按 entityId 精准修改已有实体的颜色或名称
- */
-export function updateEntity(
-  entityId: string,
-  colorName?: string | null,
-  newLabel?: string | null,
-) {
-  const safeColor = colorName ? Cesium.Color.fromCssColorString(colorName) : undefined
-
-  const marker = markerRegistry.get(entityId)
-  if (marker) {
-    if (safeColor && marker.point) {
-      marker.point.color = new Cesium.ConstantProperty(safeColor)
-    }
-    if (newLabel && marker.label) {
-      marker.label.text = new Cesium.ConstantProperty(newLabel)
-    }
-    return
-  }
-
-  const ds = geoJsonRegistry.get(entityId)
-  if (ds) {
-    if (newLabel) ds.name = newLabel
-    if (safeColor) {
-      for (const entity of ds.entities.values) {
-        if (entity.polyline) {
-          entity.polyline.material = new Cesium.ColorMaterialProperty(safeColor)
-        }
-        if (entity.polygon) {
-          entity.polygon.material = new Cesium.ColorMaterialProperty(safeColor.withAlpha(0.35))
-          entity.polygon.outlineColor = new Cesium.ConstantProperty(safeColor)
-        }
-        if (entity.point) {
-          entity.point.color = new Cesium.ConstantProperty(safeColor)
-        }
-      }
-    }
-  }
-}
-
-/**
- * 3d. 按 entityId 精准删除单个实体
- */
-export function removeEntity(viewer: Cesium.Viewer, entityId: string) {
-  // 使正在途中的同 ID GeoJSON 异步加载失效
-  geoJsonLoadVersion.set(entityId, (geoJsonLoadVersion.get(entityId) ?? 0) + 1)
-
-  const marker = markerRegistry.get(entityId)
-  if (marker) {
-    viewer.entities.remove(marker)
-    markerRegistry.delete(entityId)
-    return
-  }
-  const ds = geoJsonRegistry.get(entityId)
-  if (ds) {
-    viewer.dataSources.remove(ds, true)
-    geoJsonRegistry.delete(entityId)
-  }
-}
-
-/**
- * 4. 清空所有标注与 GeoJSON 图层
- */
-export function clearMarkers(viewer: Cesium.Viewer) {
-  sceneEpoch += 1
-  viewer.entities.removeAll()
-  viewer.dataSources.removeAll(true)
-  markerRegistry.clear()
-  geoJsonRegistry.clear()
-  geoJsonLoadVersion.clear()
-}
-
-/**
- * 4b. 完整复位场景（新建会话或切换会话前调用：清标绘 + 复位底图/滤镜/光照/视角）
- */
-export function resetScene(viewer: Cesium.Viewer, animate = true) {
-  clearMarkers(viewer)
-  currentBasemapStyle = { theme: 'default' }
-  switchBasemap(viewer, { provider: 'default' })
-  setEnvironment(viewer, {
-    timeOfDay: 'noon',
-    enableLighting: false,
-    enableFog: true,
-    skyAtmosphere: true,
-  })
-  resetView(viewer, animate)
-}
-
-/**
- * 4c. 销毁 Cesium Viewer 并清理模块级缓存，防止热重载或卸载后残留旧句柄
- */
-export function destroyMapViewer(viewer: Cesium.Viewer | null) {
-  sceneEpoch += 1
-  markerRegistry.clear()
-  geoJsonRegistry.clear()
-  geoJsonLoadVersion.clear()
+export function destroyMapViewer(viewer: Cesium.Viewer | null): void {
+  sceneNodes.clear()
+  vectorLayerSources.clear()
+  sceneListeners.clear()
   currentBasemapStyle = { theme: 'default' }
   if (viewer && !viewer.isDestroyed()) {
     viewer.destroy()
   }
 }
 
+// ==================== 2. 4 原语场景补丁引擎 ====================
+
+export function applyScenePatch(viewer: Cesium.Viewer, patch: ScenePatch, animate = true): void {
+  if (viewer.isDestroyed() || !patch || !patch.op) return
+  console.log('[GeoAI] 执行 ScenePatch:', patch)
+  applyPatchInternal(viewer, patch, animate)
+  notifySceneListeners()
+}
+
+export function applyScenePatches(viewer: Cesium.Viewer, patches: ScenePatch[], animate = true): void {
+  if (viewer.isDestroyed() || !patches || patches.length === 0) return
+  for (const patch of patches) {
+    if (viewer.isDestroyed()) return
+    console.log('[GeoAI] 执行 ScenePatch:', patch)
+    applyPatchInternal(viewer, patch, animate)
+  }
+  notifySceneListeners()
+}
+
 /**
- * 5. 回到中国默认视角
+ * 声明式同步完整场景存档（用于 F5 刷新、切换会话、撤回到 seq N，一次到位零抖动）。
  */
-export function resetView(viewer: Cesium.Viewer, animate = true) {
+export function syncSceneNodes(viewer: Cesium.Viewer, nodes: SceneNode[], animate = false): void {
+  if (viewer.isDestroyed()) return
+
+  // 1. 清空现有矢量图层与内存镜像
+  clearAllVectorLayers(viewer)
+  sceneNodes.clear()
+
+  // 2. 恢复系统默认态（如果目标快照里没有覆盖对应系统槽位，保持干净默认态）
+  const hasBasemap = nodes.some((n) => n.id === '$basemap')
+  const hasFilter = nodes.some((n) => n.id === '$basemap_filter')
+  const hasEnv = nodes.some((n) => n.id === '$environment')
+  const hasCamera = nodes.some((n) => n.id === '$camera')
+
+  currentBasemapStyle = { theme: 'default' }
+  if (!hasBasemap) {
+    applyBasemap(viewer, { provider: 'default' })
+  }
+  if (!hasFilter) {
+    applyBasemapFilter(viewer, { theme: 'default' })
+  }
+  if (!hasEnv) {
+    applyEnvironment(viewer, {
+      timeOfDay: 'noon',
+      enableLighting: false,
+      enableFog: true,
+      skyAtmosphere: true,
+    })
+  }
+
+  // 3. 按 系统槽位 → 图层容器 → 要素节点 有序落地
+  const ordered = [
+    ...nodes.filter((n) => n.id.startsWith('$')),
+    ...nodes.filter((n) => !n.id.startsWith('$') && n.kind.startsWith('layer.')),
+    ...nodes.filter((n) => !n.id.startsWith('$') && !n.kind.startsWith('layer.')),
+  ]
+
+  for (const node of ordered) {
+    applyPatchInternal(
+      viewer,
+      {
+        op: 'UPSERT',
+        id: node.id,
+        kind: node.kind,
+        layerId: node.layerId ?? null,
+        name: node.name,
+        summary: node.summary ?? null,
+        spec: node.spec ?? {},
+      },
+      animate,
+    )
+  }
+
+  if (!hasCamera) {
+    resetView(viewer, animate)
+  }
+
+  notifySceneListeners()
+}
+
+export function resetScene(viewer: Cesium.Viewer, animate = true): void {
+  syncSceneNodes(viewer, [], animate)
+}
+
+export function clearScene(viewer: Cesium.Viewer): void {
+  applyScenePatch(viewer, { op: 'CLEAR' })
+}
+
+function applyPatchInternal(viewer: Cesium.Viewer, patch: ScenePatch, animate: boolean): void {
+  switch (patch.op) {
+    case 'UPSERT':
+      applyUpsertInternal(viewer, patch, animate)
+      break
+    case 'PATCH':
+      applyMergePatchInternal(viewer, patch, animate)
+      break
+    case 'REMOVE':
+      applyRemoveInternal(viewer, patch.id ?? '', animate)
+      break
+    case 'CLEAR':
+      applyClearInternal(viewer, patch.layerId ?? null)
+      break
+    default:
+      break
+  }
+}
+
+function applyUpsertInternal(viewer: Cesium.Viewer, patch: ScenePatch, animate: boolean): void {
+  const id = patch.id?.trim()
+  const kind = patch.kind?.trim()
+  if (!id || !kind) return
+
+  const spec = patch.spec ? deepCopyRecord(patch.spec) : {}
+  const name = patch.name?.trim() || id
+
+  // 1. 系统槽位节点（$basemap / $basemap_filter / $environment / $camera）
+  if (id.startsWith('$')) {
+    const node: SceneNode = { id, kind, layerId: null, name, summary: patch.summary ?? null, spec }
+    sceneNodes.set(id, node)
+    applySystemSlot(viewer, node, animate)
+    return
+  }
+
+  // 2. 图层容器节点（layer.vector 等）
+  if (kind.startsWith('layer.')) {
+    const prevOpacity = sceneNodes.has(id) ? readNodeOpacity(sceneNodes.get(id)!) : null
+    const node: SceneNode = { id, kind, layerId: null, name, summary: patch.summary ?? null, spec }
+    sceneNodes.set(id, node)
+    const ds = ensureVectorDataSource(viewer, id)
+    ds.name = name
+    ds.show = readNodeVisible(node)
+    if (prevOpacity !== null && Math.abs(prevOpacity - readNodeOpacity(node)) > 1e-4) {
+      rerenderVectorLayer(id)
+    }
+    return
+  }
+
+  // 3. 地图要素节点（自动归属并懒创建目标图层）
+  const effectiveLayerId = patch.layerId?.trim() || DEFAULT_LAYER_ID
+  const old = sceneNodes.get(id)
+  if (old?.layerId && old.layerId !== effectiveLayerId) {
+    vectorLayerSources.get(old.layerId)?.entities.removeById(id)
+  }
+
+  const layerNode = ensureVectorLayerNode(viewer, effectiveLayerId)
+  const ds = ensureVectorDataSource(viewer, effectiveLayerId)
+  const node: SceneNode = {
+    id,
+    kind,
+    layerId: effectiveLayerId,
+    name,
+    summary: patch.summary ?? null,
+    spec,
+  }
+  sceneNodes.set(id, node)
+  renderFeatureNode(ds, node, readNodeOpacity(layerNode))
+}
+
+function applyMergePatchInternal(viewer: Cesium.Viewer, patch: ScenePatch, animate: boolean): void {
+  const id = patch.id?.trim()
+  if (!id) return
+  const old = sceneNodes.get(id)
+  if (!old) return
+
+  const nextName = patch.name?.trim() || old.name
+  const nextSummary = patch.summary?.trim() || old.summary
+  const nextSpec = deepMergeRecord(old.spec, patch.spec ?? {})
+
+  if (id.startsWith('$')) {
+    const updated: SceneNode = { ...old, name: nextName, summary: nextSummary, spec: nextSpec }
+    sceneNodes.set(id, updated)
+    applySystemSlot(viewer, updated, animate)
+    return
+  }
+
+  if (old.kind.startsWith('layer.')) {
+    const oldOpacity = readNodeOpacity(old)
+    const updated: SceneNode = { ...old, name: nextName, summary: nextSummary, spec: nextSpec }
+    sceneNodes.set(id, updated)
+    const ds = ensureVectorDataSource(viewer, id)
+    ds.name = nextName
+    ds.show = readNodeVisible(updated)
+    if (Math.abs(oldOpacity - readNodeOpacity(updated)) > 1e-4) {
+      rerenderVectorLayer(id)
+    }
+    return
+  }
+
+  const nextLayerId = patch.layerId?.trim() || old.layerId || DEFAULT_LAYER_ID
+  if (old.layerId && old.layerId !== nextLayerId) {
+    vectorLayerSources.get(old.layerId)?.entities.removeById(id)
+  }
+  const layerNode = ensureVectorLayerNode(viewer, nextLayerId)
+  const ds = ensureVectorDataSource(viewer, nextLayerId)
+  const updated: SceneNode = {
+    ...old,
+    layerId: nextLayerId,
+    name: nextName,
+    summary: nextSummary,
+    spec: nextSpec,
+  }
+  sceneNodes.set(id, updated)
+  renderFeatureNode(ds, updated, readNodeOpacity(layerNode))
+}
+
+function applyRemoveInternal(viewer: Cesium.Viewer, rawId: string, animate: boolean): void {
+  const id = rawId.trim()
+  if (!id) return
+
+  if (id === '$camera') {
+    sceneNodes.delete('$camera')
+    resetView(viewer, animate)
+    return
+  }
+
+  const old = sceneNodes.get(id)
+  sceneNodes.delete(id)
+  if (!old) return
+
+  if (old.kind.startsWith('layer.')) {
+    const ds = vectorLayerSources.get(id)
+    if (ds) {
+      viewer.dataSources.remove(ds, true)
+      vectorLayerSources.delete(id)
+    }
+    for (const [nodeId, node] of Array.from(sceneNodes.entries())) {
+      if (node.layerId === id) {
+        sceneNodes.delete(nodeId)
+      }
+    }
+    return
+  }
+
+  if (old.layerId) {
+    vectorLayerSources.get(old.layerId)?.entities.removeById(id)
+  }
+}
+
+function applyClearInternal(viewer: Cesium.Viewer, rawLayerId: string | null): void {
+  const targetLayer = rawLayerId?.trim()
+  if (targetLayer) {
+    vectorLayerSources.get(targetLayer)?.entities.removeAll()
+    for (const [nodeId, node] of Array.from(sceneNodes.entries())) {
+      if (node.layerId === targetLayer) {
+        sceneNodes.delete(nodeId)
+      }
+    }
+    return
+  }
+
+  clearAllVectorLayers(viewer)
+  for (const [nodeId] of Array.from(sceneNodes.entries())) {
+    if (!nodeId.startsWith('$')) {
+      sceneNodes.delete(nodeId)
+    }
+  }
+}
+
+function clearAllVectorLayers(viewer: Cesium.Viewer): void {
+  viewer.entities.removeAll()
+  for (const ds of vectorLayerSources.values()) {
+    viewer.dataSources.remove(ds, true)
+  }
+  vectorLayerSources.clear()
+}
+
+function ensureVectorLayerNode(viewer: Cesium.Viewer, layerId: string): SceneNode {
+  const existing = sceneNodes.get(layerId)
+  if (existing) return existing
+
+  const displayName =
+    layerId === DEFAULT_LAYER_ID
+      ? '默认标注层'
+      : layerId === MILITARY_LAYER_ID
+        ? '军事态势层'
+        : layerId
+  const node: SceneNode = {
+    id: layerId,
+    kind: 'layer.vector',
+    layerId: null,
+    name: displayName,
+    summary: '矢量图层',
+    spec: { visible: true, opacity: 1.0 },
+  }
+  sceneNodes.set(layerId, node)
+  const ds = ensureVectorDataSource(viewer, layerId)
+  ds.name = displayName
+  ds.show = true
+  return node
+}
+
+function ensureVectorDataSource(viewer: Cesium.Viewer, layerId: string): Cesium.CustomDataSource {
+  const existing = vectorLayerSources.get(layerId)
+  if (existing) return existing
+
+  const ds = new Cesium.CustomDataSource(layerId)
+  vectorLayerSources.set(layerId, ds)
+  void viewer.dataSources.add(ds)
+  return ds
+}
+
+function rerenderVectorLayer(layerId: string): void {
+  const layerNode = sceneNodes.get(layerId)
+  const ds = vectorLayerSources.get(layerId)
+  if (!layerNode || !ds) return
+  const opacity = readNodeOpacity(layerNode)
+  ds.entities.removeAll()
+  for (const node of sceneNodes.values()) {
+    if (node.layerId === layerId) {
+      renderFeatureNode(ds, node, opacity)
+    }
+  }
+}
+
+function readNodeVisible(node: SceneNode): boolean {
+  return node.spec.visible !== false
+}
+
+function readNodeOpacity(node: SceneNode): number {
+  const raw = node.spec.opacity
+  return typeof raw === 'number' && Number.isFinite(raw) ? Math.max(0.05, Math.min(1.0, raw)) : 1.0
+}
+
+// ==================== 3. 系统槽位执行器 ====================
+
+function applySystemSlot(viewer: Cesium.Viewer, node: SceneNode, animate: boolean): void {
+  switch (node.id) {
+    case '$basemap':
+      applyBasemap(viewer, node.spec)
+      break
+    case '$basemap_filter':
+      applyBasemapFilter(viewer, node.spec)
+      break
+    case '$environment':
+      applyEnvironment(viewer, node.spec)
+      break
+    case '$camera': {
+      const lng = typeof node.spec.lng === 'number' ? node.spec.lng : null
+      const lat = typeof node.spec.lat === 'number' ? node.spec.lat : null
+      const height = typeof node.spec.height === 'number' ? node.spec.height : 50_000
+      if (lng != null && lat != null) {
+        flyToLocation(viewer, lng, lat, height, animate)
+      }
+      break
+    }
+    default:
+      break
+  }
+}
+
+export function flyToLocation(
+  viewer: Cesium.Viewer,
+  lng: number,
+  lat: number,
+  height = 50_000,
+  animate = true,
+): void {
+  viewer.camera.flyTo({
+    destination: Cesium.Cartesian3.fromDegrees(lng, lat, height),
+    duration: animate ? 1.8 : 0,
+  })
+}
+
+export function resetView(viewer: Cesium.Viewer, animate = true): void {
   flyToLocation(
     viewer,
     DEFAULT_CHINA_VIEW.lng,
@@ -508,21 +475,7 @@ export function resetView(viewer: Cesium.Viewer, animate = true) {
   )
 }
 
-const BASEMAP_PRESETS: Record<
-  string,
-  { brightness: number; contrast: number; saturation: number; hue: number; gamma: number }
-> = {
-  default: { brightness: 1.0, contrast: 1.0, saturation: 1.0, hue: 0.0, gamma: 1.0 },
-  dark: { brightness: 0.45, contrast: 1.35, saturation: 0.35, hue: 0.0, gamma: 0.8 },
-  night: { brightness: 0.32, contrast: 1.45, saturation: 0.65, hue: 0.6, gamma: 0.75 },
-  blueprint: { brightness: 0.55, contrast: 1.4, saturation: 1.25, hue: 1.4, gamma: 0.85 },
-  vintage: { brightness: 0.9, contrast: 1.1, saturation: 0.45, hue: -0.2, gamma: 1.15 },
-}
-
-/**
- * 5a. 动态切换地球底图瓦片源（支持内置高德影像/电子路网/OSM/Carto暗黑/ArcGIS/天地图，以及任意自定义 XYZ 瓦片 URL）
- */
-export function switchBasemap(viewer: Cesium.Viewer, spec: Record<string, unknown>) {
+function applyBasemap(viewer: Cesium.Viewer, spec: Record<string, unknown>): void {
   const provider = typeof spec.provider === 'string' ? spec.provider.trim().toLowerCase() : 'default'
   const customUrl = typeof spec.customUrl === 'string' ? spec.customUrl.trim() : ''
   const { base, labelOverlay, sourceName } = resolveBasemapProviders(provider, customUrl)
@@ -532,15 +485,11 @@ export function switchBasemap(viewer: Cesium.Viewer, spec: Record<string, unknow
   if (labelOverlay) {
     viewer.imageryLayers.addImageryProvider(labelOverlay)
   }
-  // 重新应用当前已激活的底图滤镜风格，避免换底图后滤镜丢失
-  updateBasemapStyle(viewer, currentBasemapStyle)
+  applyBasemapFilter(viewer, currentBasemapStyle)
   console.log(`[GeoAI] 已切换底图源: ${sourceName}`)
 }
 
-/**
- * 5b. 动态调整底图配色与滤镜（无需重启或重新拉瓦片，毫秒级生效）
- */
-export function updateBasemapStyle(viewer: Cesium.Viewer, style: Record<string, unknown>) {
+function applyBasemapFilter(viewer: Cesium.Viewer, style: Record<string, unknown>): void {
   currentBasemapStyle = { ...style }
   const theme = typeof style.theme === 'string' ? style.theme.toLowerCase() : 'default'
   const preset = BASEMAP_PRESETS[theme] ?? BASEMAP_PRESETS.default
@@ -561,10 +510,7 @@ export function updateBasemapStyle(viewer: Cesium.Viewer, style: Record<string, 
   }
 }
 
-/**
- * 5c. 动态切换地球环境光照、雾效与大气层（模拟黎明/正午/黄昏/午夜太阳角）
- */
-export function setEnvironment(viewer: Cesium.Viewer, env: Record<string, unknown>) {
+function applyEnvironment(viewer: Cesium.Viewer, env: Record<string, unknown>): void {
   const timeOfDay = typeof env.timeOfDay === 'string' ? env.timeOfDay.toLowerCase() : 'noon'
   const enableLighting = typeof env.enableLighting === 'boolean' ? env.enableLighting : false
   const enableFog = typeof env.enableFog === 'boolean' ? env.enableFog : true
@@ -576,12 +522,11 @@ export function setEnvironment(viewer: Cesium.Viewer, env: Record<string, unknow
     viewer.scene.skyAtmosphere.show = skyAtmosphere
   }
 
-  // 以中国东八区（UTC+8）为例设置太阳时刻，对应 UTC 小时
   const utcIsoByTime: Record<string, string> = {
-    dawn: '2026-06-21T22:00:00Z', // 北京时间 06:00
-    noon: '2026-06-21T04:00:00Z', // 北京时间 12:00
-    dusk: '2026-06-21T10:30:00Z', // 北京时间 18:30
-    midnight: '2026-06-21T16:00:00Z', // 北京时间 00:00
+    dawn: '2026-06-21T22:00:00Z',
+    noon: '2026-06-21T04:00:00Z',
+    dusk: '2026-06-21T10:30:00Z',
+    midnight: '2026-06-21T16:00:00Z',
   }
   const iso = utcIsoByTime[timeOfDay]
   if (iso) {
@@ -590,104 +535,8 @@ export function setEnvironment(viewer: Cesium.Viewer, env: Record<string, unknow
   }
 }
 
-/**
- * 6. 统一调度器：把后端 Spring AI 返回的 MapAction JSON 执行成真实地图动作
- */
-export async function executeMapAction(viewer: Cesium.Viewer, action: MapAction): Promise<void> {
-  console.log('[GeoAI] 执行地图指令:', action)
+// ==================== 4. 客户端双向工具（读取相机 / 截屏） ====================
 
-  switch (action.action) {
-    case 'FLY_TO':
-      if (action.lng != null && action.lat != null) {
-        if (action.label) {
-          addMarker(
-            viewer,
-            action.lng,
-            action.lat,
-            action.label,
-            action.color ?? 'red',
-            action.entityId,
-          )
-        }
-        flyToLocation(viewer, action.lng, action.lat, action.height ?? 50_000)
-      }
-      break
-
-    case 'ADD_MARKER':
-      if (action.lng != null && action.lat != null) {
-        addMarker(
-          viewer,
-          action.lng,
-          action.lat,
-          action.label ?? '标注点',
-          action.color ?? 'yellow',
-          action.entityId,
-        )
-      }
-      break
-
-    case 'ADD_GEOJSON':
-      if (action.geojson) {
-        await addGeoJson(viewer, action.geojson, action.label, action.color ?? 'cyan', action.entityId)
-      }
-      break
-
-    case 'UPDATE_ENTITY':
-      if (action.entityId) {
-        updateEntity(action.entityId, action.color, action.label)
-      }
-      break
-
-    case 'REMOVE_ENTITY':
-      if (action.entityId) {
-        removeEntity(viewer, action.entityId)
-      }
-      break
-
-    case 'SWITCH_BASEMAP':
-      if (action.style) {
-        switchBasemap(viewer, action.style)
-      }
-      break
-
-    case 'UPDATE_STYLE':
-      if (action.style) {
-        updateBasemapStyle(viewer, action.style)
-      }
-      break
-
-    case 'SET_ENVIRONMENT':
-      if (action.style) {
-        setEnvironment(viewer, action.style)
-      }
-      break
-
-    case 'CLEAR_MARKERS':
-      clearMarkers(viewer)
-      break
-
-    case 'RESET_VIEW':
-      resetView(viewer)
-      break
-
-    default:
-      break
-  }
-}
-
-/**
- * 7. 按顺序执行多工具 Agent 返回的动作指令队列（严格串行，防止异步 GeoJSON 竞态）
- */
-export async function executeMapActions(viewer: Cesium.Viewer, actions: MapAction[]): Promise<void> {
-  for (const action of actions) {
-    if (viewer.isDestroyed()) return
-    await executeMapAction(viewer, action)
-  }
-}
-
-/**
- * 8. 初代客户端双向工具：读取 Cesium 当前真实相机姿态与视野范围（bbox）
- */
 export function getLiveCameraInfo(viewer: Cesium.Viewer): Record<string, unknown> {
   if (viewer.isDestroyed()) {
     return { ok: false, error: 'Cesium Viewer 已销毁' }
@@ -716,9 +565,6 @@ export function getLiveCameraInfo(viewer: Cesium.Viewer): Record<string, unknown
   return info
 }
 
-/**
- * 9. 初代客户端双向工具：截取当前三维地球画面（缩放到 maxWidth 的 JPEG Base64）
- */
 export function captureMapScreenshot(
   viewer: Cesium.Viewer,
   maxWidth = 960,
@@ -728,7 +574,6 @@ export function captureMapScreenshot(
     return { ok: false, error: 'Cesium Viewer 已销毁' }
   }
   try {
-    // 强制同步渲染一帧，确保刚执行的标绘或换底图已绘制到画布
     viewer.scene.render()
     const srcCanvas = viewer.scene.canvas
     const srcW = srcCanvas.width
@@ -765,4 +610,44 @@ export function captureMapScreenshot(
       error: err instanceof Error ? err.message : String(err),
     }
   }
+}
+
+// ==================== 5. 递归深拷贝 / Merge 辅助 ====================
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+function deepCopyRecord(src: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(src)) {
+    if (isPlainRecord(v)) {
+      out[k] = deepCopyRecord(v)
+    } else if (Array.isArray(v)) {
+      out[k] = v.map((item) => (isPlainRecord(item) ? deepCopyRecord(item) : item))
+    } else {
+      out[k] = v
+    }
+  }
+  return out
+}
+
+function deepMergeRecord(
+  base: Record<string, unknown>,
+  patch: Record<string, unknown>,
+): Record<string, unknown> {
+  const out = deepCopyRecord(base)
+  for (const [k, pv] of Object.entries(patch)) {
+    const bv = out[k]
+    if (isPlainRecord(pv) && isPlainRecord(bv)) {
+      out[k] = deepMergeRecord(bv, pv)
+    } else if (isPlainRecord(pv)) {
+      out[k] = deepCopyRecord(pv)
+    } else if (Array.isArray(pv)) {
+      out[k] = pv.map((item) => (isPlainRecord(item) ? deepCopyRecord(item) : item))
+    } else {
+      out[k] = pv
+    }
+  }
+  return out
 }
