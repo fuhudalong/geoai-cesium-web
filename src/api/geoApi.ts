@@ -143,6 +143,16 @@ export async function setDefaultModel(id: string): Promise<ModelEndpointView[]> 
   return (await response.json()) as ModelEndpointView[]
 }
 
+export async function toggleModelEnabled(id: string): Promise<ModelEndpointView[]> {
+  const response = await fetch(`/api/llm/models/${encodeURIComponent(id)}/toggle`, {
+    method: 'POST',
+  })
+  if (!response.ok) {
+    throw new Error(`切换模型启用状态失败 (${response.status})`)
+  }
+  return (await response.json()) as ModelEndpointView[]
+}
+
 export async function testModel(id: string): Promise<ModelProbeResult> {
   const response = await fetch(`/api/llm/models/${encodeURIComponent(id)}/test`, {
     method: 'POST',

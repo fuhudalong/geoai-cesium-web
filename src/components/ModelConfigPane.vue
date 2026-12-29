@@ -4,6 +4,7 @@ import {
   deleteModel,
   setDefaultModel,
   testModel,
+  toggleModelEnabled,
   upsertModel,
 } from '../api/geoApi'
 import type {
@@ -27,7 +28,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (e: 'update:models', list: ModelEndpointView[]): void
+  (e: 'update:models', list: ModelEndpointView[], preferredId?: string): void
   (e: 'back'): void
   (e: 'healthRefresh'): void
 }>()
@@ -35,10 +36,20 @@ const emit = defineEmits<{
 const errorMsg = ref<string | null>(null)
 const probeResults = ref<Record<string, ModelProbeResult>>({})
 const probingId = ref<string | null>(null)
+const togglingId = ref<string | null>(null)
 const editing = ref<ModelEndpointUpsertRequest | null>(null)
 const modalOpen = ref(false)
 const isNew = ref(false)
 const saving = ref(false)
+
+const enabledSmartCount = computed(
+  () => props.models.filter((m) => m.role === 'SMART' && m.enabled).length,
+)
+
+/** 至少保留一个启用的 SMART 主模型，避免误关后无主模型可用 */
+function isDisableLocked(m: ModelEndpointView): boolean {
+  return m.enabled && m.role === 'SMART' && enabledSmartCount.value <= 1
+}
 
 const grouped = computed(() =>
   ROLE_ORDER.map((role) => ({
@@ -105,8 +116,12 @@ async function handleSave() {
   }
   saving.value = true
   try {
+    const savedId = editing.value.id.trim()
+    const shouldActivate =
+      Boolean(editing.value.isDefault) &&
+      (editing.value.role === 'SMART' || editing.value.role === 'FAST')
     const updated = await upsertModel(editing.value)
-    emit('update:models', updated)
+    emit('update:models', updated, shouldActivate ? savedId : undefined)
     emit('healthRefresh')
     modalOpen.value = false
     editing.value = null
@@ -121,11 +136,33 @@ async function handleSave() {
 async function handleSetDefault(id: string) {
   try {
     const updated = await setDefaultModel(id)
-    emit('update:models', updated)
+    const target = updated.find((m) => m.id === id)
+    // 切换 SMART/FAST 默认模型时，把该 id 透传给父组件立即切换当前对话模型
+    const preferredId =
+      target && (target.role === 'SMART' || target.role === 'FAST') ? target.id : undefined
+    emit('update:models', updated, preferredId)
     emit('healthRefresh')
     errorMsg.value = null
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : '切换失败'
+  }
+}
+
+async function handleToggleEnabled(m: ModelEndpointView) {
+  if (isDisableLocked(m)) {
+    errorMsg.value = '至少需要保留一个启用的 SMART 主模型'
+    return
+  }
+  togglingId.value = m.id
+  try {
+    const updated = await toggleModelEnabled(m.id)
+    emit('update:models', updated)
+    emit('healthRefresh')
+    errorMsg.value = null
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : '切换启用状态失败'
+  } finally {
+    togglingId.value = null
   }
 }
 
@@ -190,11 +227,22 @@ function handleCancelModal() {
           :key="m.id"
           size="small"
           class="model-card"
-          :class="{ 'is-default': m.isDefault }"
+          :class="{ 'is-default': m.isDefault && m.enabled, 'is-disabled': !m.enabled }"
         >
           <div class="model-top">
             <span class="model-title">{{ m.displayName }}</span>
-            <a-tag v-if="m.isDefault" color="blue">默认</a-tag>
+            <div class="model-top-right">
+              <a-tag v-if="m.isDefault && m.enabled" color="blue">默认</a-tag>
+              <a-tag v-if="!m.enabled" color="default">已禁用</a-tag>
+              <a-switch
+                size="small"
+                :checked="m.enabled"
+                :loading="togglingId === m.id"
+                :disabled="isDisableLocked(m)"
+                :title="isDisableLocked(m) ? '至少保留一个启用的 SMART 主模型' : (m.enabled ? '点击禁用该端点' : '点击启用该端点')"
+                @change="handleToggleEnabled(m)"
+              />
+            </div>
           </div>
           <div class="model-code"><code>{{ m.modelName }}</code></div>
           <div class="tag-row">
@@ -205,8 +253,8 @@ function handleCancelModal() {
             <a-tag v-if="m.supportsVision">视觉</a-tag>
           </div>
           <div class="card-btns">
-            <a-button size="small" :disabled="m.isDefault" @click="handleSetDefault(m.id)">
-              {{ m.isDefault ? '当前默认' : '设为默认' }}
+            <a-button size="small" :disabled="m.isDefault && m.enabled" @click="handleSetDefault(m.id)">
+              {{ m.isDefault && m.enabled ? '当前默认' : '设为默认' }}
             </a-button>
             <a-button
               size="small"
@@ -371,6 +419,10 @@ function handleCancelModal() {
   border-color: #1677ff;
 }
 
+.model-card.is-disabled {
+  opacity: 0.58;
+}
+
 .role-label {
   font-size: 11.5px;
   font-weight: 600;
@@ -386,7 +438,15 @@ function handleCancelModal() {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   margin-bottom: 4px;
+}
+
+.model-top-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .model-title {

@@ -74,18 +74,54 @@ const currentSessionTitle = computed(() => {
 const activeSmartModel = computed(() => {
   const chosen = models.value.find((m) => m.id === selectedModelId.value && m.enabled)
   if (chosen) return chosen.modelName
-  const smart = models.value.find((m) => m.role === 'SMART' && m.isDefault && m.enabled)
+  const smart = models.value.find(
+    (m) => m.role === 'SMART' && m.isDefault && m.enabled && m.apiKeyConfigured,
+  )
   return smart ? smart.modelName : health.value?.model ?? '未连接'
 })
 
-function syncSelectedModel(list: ModelEndpointView[]) {
-  const stillValid = list.some((m) => m.id === selectedModelId.value && m.enabled && m.apiKeyConfigured)
-  if (stillValid) return
-  const defSmart =
+/**
+ * 主对话自动选型：严格按 SMART(默认) → SMART(任意已就绪) → FAST(默认) → FAST(任意已就绪) 兜底。
+ * 绝不自动落到 LOCAL（本地 Ollama 仅允许用户主动从下拉菜单勾选），避免接口按 role 字母序返回时
+ * LOCAL 排在 SMART 前面导致误连不可用的本地服务。
+ */
+function pickAutoChatModel(list: ModelEndpointView[]): ModelEndpointView | undefined {
+  return (
     list.find((m) => m.role === 'SMART' && m.isDefault && m.enabled && m.apiKeyConfigured) ??
-    list.find((m) => m.role !== 'VISION' && m.role !== 'EMBEDDING' && m.enabled && m.apiKeyConfigured) ??
-    list.find((m) => m.enabled && m.role !== 'EMBEDDING')
-  selectedModelId.value = defSmart ? defSmart.id : ''
+    list.find((m) => m.role === 'SMART' && m.enabled && m.apiKeyConfigured) ??
+    list.find((m) => m.role === 'FAST' && m.isDefault && m.enabled && m.apiKeyConfigured) ??
+    list.find((m) => m.role === 'FAST' && m.enabled && m.apiKeyConfigured)
+  )
+}
+
+function syncSelectedModel(list: ModelEndpointView[], preferredId?: string) {
+  // 1. 用户在模型配置页刚把某个可用的 SMART/FAST 模型设为默认（或保存为默认）时，立即联动切换过去
+  if (preferredId) {
+    const preferred = list.find(
+      (m) =>
+        m.id === preferredId &&
+        m.enabled &&
+        m.apiKeyConfigured &&
+        (m.role === 'SMART' || m.role === 'FAST'),
+    )
+    if (preferred) {
+      selectedModelId.value = preferred.id
+      return
+    }
+  }
+  // 2. 当前选中的模型依然启用且 Key 就绪时，保留用户当前会话选择
+  const stillValid = list.some(
+    (m) =>
+      m.id === selectedModelId.value &&
+      m.enabled &&
+      m.apiKeyConfigured &&
+      m.role !== 'VISION' &&
+      m.role !== 'EMBEDDING',
+  )
+  if (stillValid) return
+  // 3. 重新按云端优先级自动选型（绝不自动落到 LOCAL）
+  const auto = pickAutoChatModel(list)
+  selectedModelId.value = auto ? auto.id : ''
 }
 
 onMounted(async () => {
@@ -619,7 +655,7 @@ function handleReset() {
         <ModelConfigPane
           v-else
           :models="models"
-          @update:models="(next) => { models = next; syncSelectedModel(next) }"
+          @update:models="(next, preferredId) => { models = next; syncSelectedModel(next, preferredId) }"
           @back="centerView = 'chat'"
           @health-refresh="refreshHealth"
         />

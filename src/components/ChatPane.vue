@@ -41,9 +41,13 @@ const THINKING_OPTIONS: Array<{ value: ThinkingLevel; label: string; enLabel: st
   { value: 'high', label: '高', enLabel: 'High' },
 ]
 
-// 可供主对话执行的模型列表（过滤掉未启用、纯 VISION 或纯 EMBEDDING 向量模型）
+const CHAT_ROLE_RANK: Record<string, number> = { SMART: 0, FAST: 1, LOCAL: 2 }
+
+// 可供主对话执行的模型列表（过滤掉未启用、纯 VISION 或纯 EMBEDDING 向量模型，按 SMART → FAST → LOCAL 排序）
 const selectableModels = computed(() =>
-  props.models.filter((m) => m.enabled && m.role !== 'VISION' && m.role !== 'EMBEDDING'),
+  props.models
+    .filter((m) => m.enabled && m.role !== 'VISION' && m.role !== 'EMBEDDING')
+    .sort((a, b) => (CHAT_ROLE_RANK[a.role] ?? 9) - (CHAT_ROLE_RANK[b.role] ?? 9)),
 )
 
 const selectedModelObj = computed(() =>
